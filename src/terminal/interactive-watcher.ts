@@ -1,18 +1,15 @@
 import * as readline from 'readline';
 import { WordTracker } from './word-tracker';
-
-const C = {
-  reset: '\x1b[0m',
-  bold: '\x1b[1m',
-  dim: '\x1b[2m',
-  red: '\x1b[31m',
-  green: '\x1b[32m',
-  yellow: '\x1b[33m',
-  blue: '\x1b[34m',
-  magenta: '\x1b[35m',
-  cyan: '\x1b[36m',
-  white: '\x1b[37m'
-};
+import {
+  C,
+  printHelp,
+  printStats,
+  runDexCommand,
+  runSearchCommand,
+  runCatchCommand,
+  runBerryCommand,
+  runFleeCommand
+} from './commands';
 
 export function startInteractiveWatcher(): void {
   const tracker = new WordTracker();
@@ -21,8 +18,8 @@ export function startInteractiveWatcher(): void {
   console.log(`\n${C.bold}${C.cyan}╔═══════════════════════════════════════════════════════════════╗${C.reset}`);
   console.log(`${C.bold}${C.cyan}║   VS POKECODE - Interactive Terminal Typing Mode              ║${C.reset}`);
   console.log(`${C.bold}${C.cyan}╚═══════════════════════════════════════════════════════════════╝${C.reset}`);
-  console.log(`${C.dim}Type any text or code below. Every 8 words, a wild Pokemon spawns!${C.reset}`);
-  console.log(`${C.dim}Press Ctrl+C or type 'exit' to quit.${C.reset}\n`);
+  console.log(`${C.dim}Type any text or code below. Wild Pokemon appear every 8 words (with cooldowns).${C.reset}`);
+  console.log(`${C.dim}Commands: catch [pb|gb|ub|mb], berry [rz|gr], flee, spawn, dex, search <name>, stats, help, exit${C.reset}\n`);
 
   const rl = readline.createInterface({
     input: process.stdin,
@@ -41,7 +38,8 @@ export function startInteractiveWatcher(): void {
     if (exitRequested) return;
 
     const trimmed = line.trim();
-    if (trimmed.toLowerCase() === 'exit' || trimmed.toLowerCase() === 'quit') {
+    const lower = trimmed.toLowerCase();
+    if (lower === 'exit' || lower === 'quit') {
       exitRequested = true;
       closing = true;
       rl.close();
@@ -50,13 +48,43 @@ export function startInteractiveWatcher(): void {
 
     queue = queue.then(async () => {
       if (trimmed.length > 0) {
-        const words = trimmed.split(/\s+/).filter(w => w.length > 0);
-        const session = tracker.getSession();
-        const currentWords = session.wordsTyped;
-        const target = session.targetWords || 8;
+        const parts = trimmed.split(/\s+/);
+        const head = parts[0].toLowerCase();
+        const rest = parts.slice(1);
 
-        console.log(`${C.dim}Typed ${words.length} words. Progress: [${(currentWords + words.length) % target}/${target} words]${C.reset}`);
-        await tracker.processInput(line);
+        if (head === 'catch' || head === 'throw' || head === 'ball') {
+          await runCatchCommand(tracker, rest[0]);
+        } else if (head === 'berry' || head === 'feed') {
+          runBerryCommand(tracker, rest[0]);
+        } else if (head === 'flee' || head === 'run') {
+          runFleeCommand(tracker);
+        } else if (head === 'spawn') {
+          await tracker.triggerTerminalSpawn(true);
+        } else if (head === 'dex' || head === 'pokedex') {
+          await runDexCommand(rest);
+        } else if (head === 'search' || head === 'find' || head === 'lookup') {
+          await runSearchCommand(rest);
+        } else if (head === 'stats') {
+          printStats();
+        } else if (head === 'help' || head === '?') {
+          printHelp();
+        } else {
+          const words = parts.filter(w => w.length > 0);
+          const session = tracker.getSession();
+          const currentWords = session.wordsTyped;
+          const target = session.targetWords || 8;
+          const cd = tracker.getCooldownStatus();
+          const active = tracker.getActiveEncounter();
+
+          let suffix = '';
+          if (active) {
+            suffix = ` (Wild ${active.species.name} waiting — type 'catch', 'berry', or 'flee')`;
+          } else if ((currentWords + words.length) >= target && cd.spawnReadyInSec > 0) {
+            suffix = ` (Spawn cooldown: ${cd.spawnReadyInSec}s)`;
+          }
+          console.log(`${C.dim}Typed ${words.length} words. Progress: [${(currentWords + words.length) % target}/${target} words]${suffix}${C.reset}`);
+          await tracker.processInput(line);
+        }
       }
 
       if (!closing) {
@@ -72,7 +100,6 @@ export function startInteractiveWatcher(): void {
 
   rl.on('close', () => {
     closing = true;
-    // Wait for any in-flight spawn to finish rendering before exiting
     queue.finally(() => {
       console.log(`\n${C.yellow}Trainer session paused! Your progress is saved.${C.reset}\n`);
       process.exit(0);

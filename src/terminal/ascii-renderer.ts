@@ -1159,6 +1159,155 @@ export async function resolvePokemonSpecies(
   return { id: json.id, name: capName };
 }
 
+export interface PokemonSearchInfo {
+  id: number;
+  name: string;
+  types: string[];
+  heightM: number | null;
+  weightKg: number | null;
+  abilities: string[];
+  stats: {
+    hp: number;
+    attack: number;
+    defense: number;
+    spAttack: number | null;
+    spDefense: number | null;
+    speed: number;
+  };
+  rarity: string;
+  description: string;
+  source: 'pokeapi' | 'local';
+}
+
+function capitalizeWords(s: string): string {
+  return s
+    .split(/[-\s]+/)
+    .filter(Boolean)
+    .map((w) => w.charAt(0).toUpperCase() + w.slice(1))
+    .join(' ');
+}
+
+/**
+ * Look up full Pokedex details for any Pokemon (1-1025+) via PokeAPI, with local catalog fallback when offline.
+ */
+export async function fetchPokemonInfo(query: string | number): Promise<PokemonSearchInfo> {
+  const raw = String(query).trim();
+  const lower = raw.toLowerCase();
+  const isNumeric = /^\d+$/.test(raw);
+  const local = isNumeric
+    ? POKEMON_DATABASE.find((p) => p.id === parseInt(raw, 10))
+    : POKEMON_DATABASE.find((p) => p.name.toLowerCase() === lower);
+
+  const offline = process.env.POKECODE_OFFLINE === '1' || process.env.POKECODE_OFFLINE === 'true';
+  if (offline) {
+    if (!local) {
+      throw new Error(`Offline mode enabled and "${raw}" is not in the local catalog.`);
+    }
+    return {
+      id: local.id,
+      name: local.name,
+      types: local.types,
+      heightM: null,
+      weightKg: null,
+      abilities: [],
+      stats: {
+        hp: local.baseStats.hp,
+        attack: local.baseStats.attack,
+        defense: local.baseStats.defense,
+        spAttack: null,
+        spDefense: null,
+        speed: local.baseStats.speed
+      },
+      rarity: local.rarity,
+      description: local.description,
+      source: 'local'
+    };
+  }
+
+  try {
+    const endpoint = `https://pokeapi.co/api/v2/pokemon/${encodeURIComponent(lower)}`;
+    const buf = await httpGetBuffer(endpoint, 4500);
+    const data = JSON.parse(buf.toString('utf-8'));
+
+    const statMap: Record<string, number> = {};
+    for (const s of data.stats || []) {
+      if (s?.stat?.name) statMap[s.stat.name] = s.base_stat;
+    }
+
+    let description = local?.description || '';
+    let rarity = local?.rarity || 'STANDARD';
+    try {
+      const spBuf = await httpGetBuffer(`https://pokeapi.co/api/v2/pokemon-species/${data.id}`, 4000);
+      const sp = JSON.parse(spBuf.toString('utf-8'));
+      const flavor = (sp.flavor_text_entries || []).find(
+        (e: any) => e?.language?.name === 'en' && e?.flavor_text
+      );
+      if (flavor) {
+        description = String(flavor.flavor_text).replace(/[\f\n\r]+/g, ' ').replace(/\s+/g, ' ').trim();
+      }
+      if (!local) {
+        if (sp.is_mythical) rarity = 'MYTHICAL';
+        else if (sp.is_legendary) rarity = 'LEGENDARY';
+        else if (typeof sp.capture_rate === 'number') {
+          if (sp.capture_rate <= 45) rarity = 'RARE';
+          else if (sp.capture_rate <= 120) rarity = 'UNCOMMON';
+          else rarity = 'COMMON';
+        }
+      }
+    } catch (_) {
+      // Optional species metadata failed; keep core Pokemon stats
+    }
+
+    return {
+      id: data.id,
+      name: local?.name || capitalizeWords(data.name || raw),
+      types: (data.types || []).map((t: any) => capitalizeWords(t?.type?.name || '')).filter(Boolean),
+      heightM: typeof data.height === 'number' ? data.height / 10 : null,
+      weightKg: typeof data.weight === 'number' ? data.weight / 10 : null,
+      abilities: (data.abilities || [])
+        .map((a: any) => {
+          const n = capitalizeWords(a?.ability?.name || '');
+          return a?.is_hidden ? `${n} (Hidden)` : n;
+        })
+        .filter(Boolean),
+      stats: {
+        hp: statMap['hp'] ?? local?.baseStats.hp ?? 0,
+        attack: statMap['attack'] ?? local?.baseStats.attack ?? 0,
+        defense: statMap['defense'] ?? local?.baseStats.defense ?? 0,
+        spAttack: statMap['special-attack'] ?? null,
+        spDefense: statMap['special-defense'] ?? null,
+        speed: statMap['speed'] ?? local?.baseStats.speed ?? 0
+      },
+      rarity,
+      description,
+      source: 'pokeapi'
+    };
+  } catch (err) {
+    if (local) {
+      return {
+        id: local.id,
+        name: local.name,
+        types: local.types,
+        heightM: null,
+        weightKg: null,
+        abilities: [],
+        stats: {
+          hp: local.baseStats.hp,
+          attack: local.baseStats.attack,
+          defense: local.baseStats.defense,
+          spAttack: null,
+          spDefense: null,
+          speed: local.baseStats.speed
+        },
+        rarity: local.rarity,
+        description: local.description,
+        source: 'local'
+      };
+    }
+    throw err;
+  }
+}
+
 /**
  * Compute visible terminal character width ignoring ANSI escape sequences.
  */

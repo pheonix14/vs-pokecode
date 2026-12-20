@@ -11,7 +11,7 @@
 2. **Terminal Plugin**: Running commands in your terminal tracks words. Every 8 words typed triggers a wild Pokemon encounter directly in your console.
 3. **Coding Streaks & Multipliers**: Keep typing without pausing to build combos (up to 4.0x multiplier). Higher streaks boost encounter rarity and shiny odds (up to 6%).
 4. **Passive Item Drops**: Hitting coding milestones automatically rewards you with Poke Balls, Great Balls, Ultra Balls, and Razz Berries.
-5. **Wild Encounters**: When your meter reaches 100% or 8 words in terminal, a wild Pokemon spawns with real-time colorful 3D-shaded ASCII art downloaded from PokeAPI artwork (with offline fallback).
+5. **Wild Encounters & Real Catching**: When your meter reaches 100% or 8 words in terminal (with spawn cooldowns), a wild Pokemon appears with real-time colorful 3D-shaded ASCII art. Catch it manually with `pokecode catch [pb|gb|ub|mb]`, calm it with `pokecode berry [rz|gr]`, or run away with `pokecode flee` before it escapes!
 6. **Level Up & Evolution**: Your Pokemon gains EXP directly from your typing. Reach target levels (e.g. Charmander Lv. 16, Ivysaur Lv. 32) to witness dynamic evolutions.
 7. **Pokedex & Party Management**: Keep up to 6 Pokemon in your active battle party, assign any Pokemon as your companion, and complete your Pokedex.
 
@@ -50,10 +50,12 @@ vs-pokecode/
 │   │   └── save-manager.ts    # Debounced auto-save & migration engine
 │   ├── terminal/              # Terminal Shell Plugin & CLI
 │   │   ├── cli.ts             # Terminal CLI entry point
-│   │   ├── ascii-renderer.ts  # Pure-Node PNG decoder & colorful 3D ASCII art engine
-│   │   ├── word-tracker.ts    # 8-word spawn engine & type-themed encounter banner
+│   │   ├── commands.ts        # Shared help, stats, dex, search, catch, berry & flee commands
+│   │   ├── ascii-renderer.ts  # Pure-Node PNG decoder, PokeAPI lookup & colorful 3D ASCII art engine
+│   │   ├── word-tracker.ts    # 8-word spawn engine, cooldowns, active encounters & item drops
+│   │   ├── interactive-watcher.ts # Serialized interactive typing & catching console
 │   │   ├── sprites.ts         # ASCII sprite loader with offline ANSI fallback
-│   │   └── plugin-installer.ts# Shell hook installer for ~/.bashrc
+│   │   └── plugin-installer.ts# Shell hook installer for bash, zsh, and fish
 │   └── ui/
 │       ├── status-bar.ts      # Interactive status bar companion & alert
 │       └── webview-provider.ts# Activity Bar sidebar WebviewViewProvider
@@ -100,26 +102,37 @@ pokecode on
 ```
 
 ### Terminal Commands
-* `pokecode on`: Enable shell plugin for `bash`, `zsh`, and/or `fish` (optional: `--shell=bash|zsh|fish`)
-* `pokecode watch`: Interactive typing console (spawns every 8 words)
-* `pokecode stats`: View trainer level, words typed, and companion stats
-* `pokecode dex`: View Pokedex discoveries
-* `pokecode spawn`: Manually summon a wild Pokemon
+* `pokecode spawn`: Summon a wild Pokemon encounter (`10s` manual cooldown)
+* `pokecode catch [pb|gb|ub|mb]`: Throw a Poke Ball at the waiting wild Pokemon (`3s` throw cooldown)
+* `pokecode berry [rz|gr]`: Feed a Razz or Golden Razz Berry to boost catch odds
+* `pokecode flee`: Walk away from the active wild encounter
+* `pokecode dex [all|caught|seen|missing|<name|id>]`: View Pokedex completion, names, rarity, counts, or a single Pokemon card
+* `pokecode search <name|id>`: Search any Pokemon (1-1025+) with ASCII art, base stat bars, abilities, lore & your trainer status
 * `pokecode ascii <name|id>`: Render any Pokemon (1-1025+) as real-time colorful ASCII art (`--shiny`, `--style=depth|color|mono`, `--width=N`, `--height=N`, `--no-bg`, `--no-glow`, `--no-edges`)
-* `pokecode doctor`: Check Node.js, terminal color mode, shell hooks, cache, and PATH
+* `pokecode watch`: Interactive typing console (also accepts `catch`, `berry`, `flee`, `spawn`, `dex`, `search`, `stats`, `help`)
+* `pokecode stats`: View trainer level, bag, active encounter, and live cooldown timers
+* `pokecode on`: Enable shell plugin for `bash`, `zsh`, and/or `fish` (`30s` auto-spawn cooldown; optional `--shell=bash|zsh|fish`)
+* `pokecode doctor`: Check Node.js, terminal color mode, shell hooks, cache, cooldowns, and PATH
 * `pokecode web`: Launch the browser preview on `http://localhost:3000`
+* `pokecode help`: Show the full categorized command guide
 * `pokecode off`: Disable shell plugin across `bash`, `zsh`, and `fish`
 
+### Cooldowns & Catch Mechanics
+* Wild Pokemon **do not** auto-catch: each spawn is marked `Seen` until you catch it with `pokecode catch`.
+* Wild encounters wait for **2 minutes** before fleeing, with `3-5` attempts depending on rarity.
+* Auto-spawn cooldown: **30s** (`POKECODE_SPAWN_COOLDOWN_SEC`), manual spawn cooldown: **10s** (`POKECODE_MANUAL_COOLDOWN_SEC`), throw cooldown: **3s** (`POKECODE_CATCH_COOLDOWN_SEC`).
+* Every **16 words** typed drops a random item (Poke Ball, Great Ball, Ultra Ball, or Razz Berry).
+
 ### VS Code Extension (Manual .vsix)
-Download `vs-pokecode-0.2.2.vsix` from the latest GitHub release and install:
+Download `vs-pokecode-0.3.0.vsix` from the latest GitHub release and install:
 ```bash
-code --install-extension vs-pokecode-0.2.2.vsix
+code --install-extension vs-pokecode-0.3.0.vsix
 ```
 Or build from source:
 ```bash
 npm run build
 npm run package
-code --install-extension vs-pokecode-0.2.2.vsix
+code --install-extension vs-pokecode-0.3.0.vsix
 ```
 
 ### Browser Live Preview

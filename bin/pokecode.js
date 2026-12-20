@@ -1806,6 +1806,116 @@ async function resolvePokemonSpecies(query) {
   const capName = json.name ? json.name.charAt(0).toUpperCase() + json.name.slice(1) : raw;
   return { id: json.id, name: capName };
 }
+function capitalizeWords(s) {
+  return s.split(/[-\s]+/).filter(Boolean).map((w) => w.charAt(0).toUpperCase() + w.slice(1)).join(" ");
+}
+async function fetchPokemonInfo(query) {
+  const raw = String(query).trim();
+  const lower = raw.toLowerCase();
+  const isNumeric = /^\d+$/.test(raw);
+  const local = isNumeric ? POKEMON_DATABASE.find((p) => p.id === parseInt(raw, 10)) : POKEMON_DATABASE.find((p) => p.name.toLowerCase() === lower);
+  const offline = process.env.POKECODE_OFFLINE === "1" || process.env.POKECODE_OFFLINE === "true";
+  if (offline) {
+    if (!local) {
+      throw new Error(`Offline mode enabled and "${raw}" is not in the local catalog.`);
+    }
+    return {
+      id: local.id,
+      name: local.name,
+      types: local.types,
+      heightM: null,
+      weightKg: null,
+      abilities: [],
+      stats: {
+        hp: local.baseStats.hp,
+        attack: local.baseStats.attack,
+        defense: local.baseStats.defense,
+        spAttack: null,
+        spDefense: null,
+        speed: local.baseStats.speed
+      },
+      rarity: local.rarity,
+      description: local.description,
+      source: "local"
+    };
+  }
+  try {
+    const endpoint = `https://pokeapi.co/api/v2/pokemon/${encodeURIComponent(lower)}`;
+    const buf = await httpGetBuffer(endpoint, 4500);
+    const data = JSON.parse(buf.toString("utf-8"));
+    const statMap = {};
+    for (const s of data.stats || []) {
+      if (s?.stat?.name) statMap[s.stat.name] = s.base_stat;
+    }
+    let description = local?.description || "";
+    let rarity = local?.rarity || "STANDARD";
+    try {
+      const spBuf = await httpGetBuffer(`https://pokeapi.co/api/v2/pokemon-species/${data.id}`, 4e3);
+      const sp = JSON.parse(spBuf.toString("utf-8"));
+      const flavor = (sp.flavor_text_entries || []).find(
+        (e) => e?.language?.name === "en" && e?.flavor_text
+      );
+      if (flavor) {
+        description = String(flavor.flavor_text).replace(/[\f\n\r]+/g, " ").replace(/\s+/g, " ").trim();
+      }
+      if (!local) {
+        if (sp.is_mythical) rarity = "MYTHICAL";
+        else if (sp.is_legendary) rarity = "LEGENDARY";
+        else if (typeof sp.capture_rate === "number") {
+          if (sp.capture_rate <= 45) rarity = "RARE";
+          else if (sp.capture_rate <= 120) rarity = "UNCOMMON";
+          else rarity = "COMMON";
+        }
+      }
+    } catch (_) {
+    }
+    return {
+      id: data.id,
+      name: local?.name || capitalizeWords(data.name || raw),
+      types: (data.types || []).map((t) => capitalizeWords(t?.type?.name || "")).filter(Boolean),
+      heightM: typeof data.height === "number" ? data.height / 10 : null,
+      weightKg: typeof data.weight === "number" ? data.weight / 10 : null,
+      abilities: (data.abilities || []).map((a) => {
+        const n = capitalizeWords(a?.ability?.name || "");
+        return a?.is_hidden ? `${n} (Hidden)` : n;
+      }).filter(Boolean),
+      stats: {
+        hp: statMap["hp"] ?? local?.baseStats.hp ?? 0,
+        attack: statMap["attack"] ?? local?.baseStats.attack ?? 0,
+        defense: statMap["defense"] ?? local?.baseStats.defense ?? 0,
+        spAttack: statMap["special-attack"] ?? null,
+        spDefense: statMap["special-defense"] ?? null,
+        speed: statMap["speed"] ?? local?.baseStats.speed ?? 0
+      },
+      rarity,
+      description,
+      source: "pokeapi"
+    };
+  } catch (err) {
+    if (local) {
+      return {
+        id: local.id,
+        name: local.name,
+        types: local.types,
+        heightM: null,
+        weightKg: null,
+        abilities: [],
+        stats: {
+          hp: local.baseStats.hp,
+          attack: local.baseStats.attack,
+          defense: local.baseStats.defense,
+          spAttack: null,
+          spDefense: null,
+          speed: local.baseStats.speed
+        },
+        rarity: local.rarity,
+        description: local.description,
+        source: "local"
+      };
+    }
+    throw err;
+  }
+}
 function visibleLength(s) {
   return s.replace(/\x1b\[[0-9;]*m/g, "").length;
 }
@@ -2063,8 +2173,69 @@ var C = {
   cyan: "\x1B[36m",
   white: "\x1B[37m"
 };
+function parseCooldownSec(envVal, fallback) {
+  if (envVal === void 0 || envVal.trim() === "") return fallback;
+  const n = Number(envVal);
+  return Number.isFinite(n) && n >= 0 ? n : fallback;
+}
+var SPAWN_COOLDOWN_MS = parseCooldownSec(process.env.POKECODE_SPAWN_COOLDOWN_SEC, 30) * 1e3;
+var MANUAL_SPAWN_COOLDOWN_MS = parseCooldownSec(process.env.POKECODE_MANUAL_COOLDOWN_SEC, 10) * 1e3;
+var CATCH_COOLDOWN_MS = parseCooldownSec(process.env.POKECODE_CATCH_COOLDOWN_SEC, 3) * 1e3;
+var ENCOUNTER_TTL_MS = 12e4;
+var DROP_INTERVAL_WORDS = 16;
+var TERMINAL_CATCH_SCALE = 0.72;
+var FLEE_CHANCE_BY_RARITY = {
+  COMMON: 0.12,
+  UNCOMMON: 0.22,
+  RARE: 0.32,
+  EPIC: 0.42,
+  LEGENDARY: 0.5,
+  MYTHICAL: 0.55
+};
+var MAX_TURNS_BY_RARITY = {
+  COMMON: 5,
+  UNCOMMON: 4,
+  RARE: 4,
+  EPIC: 3,
+  LEGENDARY: 3,
+  MYTHICAL: 3
+};
+var BALL_ALIASES = {
+  pb: "pokeball",
+  poke: "pokeball",
+  pokeball: "pokeball",
+  gb: "greatball",
+  great: "greatball",
+  greatball: "greatball",
+  ub: "ultraball",
+  ultra: "ultraball",
+  ultraball: "ultraball",
+  mb: "masterball",
+  master: "masterball",
+  masterball: "masterball"
+};
+var BERRY_ALIASES = {
+  rz: "razzberry",
+  razz: "razzberry",
+  razzberry: "razzberry",
+  gr: "goldenrazz",
+  golden: "goldenrazz",
+  goldenrazz: "goldenrazz"
+};
+function computeTerminalCatchRate(species, ballMultiplier, berryMultiplier) {
+  if (ballMultiplier >= 999) return 100;
+  return Math.max(2, Math.min(96, Math.round(species.baseCatchRate * TERMINAL_CATCH_SCALE * ballMultiplier * berryMultiplier)));
+}
+function formatDuration(ms) {
+  const totalSec = Math.max(0, Math.ceil(ms / 1e3));
+  const m = Math.floor(totalSec / 60);
+  const s = totalSec % 60;
+  return m > 0 ? `${m}m ${s}s` : `${s}s`;
+}
 var WordTracker = class {
+  pokeDir;
   sessionFile;
+  activeFile;
   spawnLockFile;
   session;
   saveManager;
@@ -2072,16 +2243,29 @@ var WordTracker = class {
   evolutionEngine;
   activeSpawn = false;
   constructor() {
-    const pokeDir = path3.join(os3.homedir(), ".pokecode");
-    if (!fs3.existsSync(pokeDir)) {
-      fs3.mkdirSync(pokeDir, { recursive: true });
+    this.pokeDir = path3.join(os3.homedir(), ".pokecode");
+    if (!fs3.existsSync(this.pokeDir)) {
+      fs3.mkdirSync(this.pokeDir, { recursive: true });
     }
-    this.sessionFile = path3.join(pokeDir, "terminal_session.json");
-    this.spawnLockFile = path3.join(pokeDir, "spawn.lock");
+    this.sessionFile = path3.join(this.pokeDir, "terminal_session.json");
+    this.activeFile = path3.join(this.pokeDir, "active_encounter.json");
+    this.spawnLockFile = path3.join(this.pokeDir, "spawn.lock");
     this.saveManager = new SaveManager();
     this.spawnEngine = new SpawnEngine();
     this.evolutionEngine = new EvolutionEngine();
     this.session = this.loadSession();
+  }
+  atomicWriteJson(target, data) {
+    try {
+      const tmp = `${target}.${process.pid}.${Date.now()}.tmp`;
+      fs3.writeFileSync(tmp, JSON.stringify(data, null, 2), "utf-8");
+      fs3.renameSync(tmp, target);
+    } catch (_) {
+      try {
+        fs3.writeFileSync(target, JSON.stringify(data, null, 2), "utf-8");
+      } catch (__) {
+      }
+    }
   }
   acquireSpawnLock(staleMs = 1e4) {
     try {
@@ -2124,20 +2308,55 @@ var WordTracker = class {
       targetWords: 8,
       totalWords: 0,
       totalSpawns: 0,
+      totalCaught: 0,
+      dropWordsProgress: 0,
       enabled: true
     };
   }
   saveSession() {
+    this.atomicWriteJson(this.sessionFile, this.session);
+  }
+  getActiveEncounter() {
+    if (!fs3.existsSync(this.activeFile)) return null;
     try {
-      const tmp = `${this.sessionFile}.${process.pid}.${Date.now()}.tmp`;
-      fs3.writeFileSync(tmp, JSON.stringify(this.session, null, 2), "utf-8");
-      fs3.renameSync(tmp, this.sessionFile);
-    } catch (_) {
-      try {
-        fs3.writeFileSync(this.sessionFile, JSON.stringify(this.session, null, 2), "utf-8");
-      } catch (__) {
+      const raw = fs3.readFileSync(this.activeFile, "utf-8");
+      const enc = JSON.parse(raw);
+      if (!enc || !enc.species || Date.now() >= enc.expiresAt) {
+        this.clearActiveEncounter();
+        return null;
       }
+      return enc;
+    } catch (_) {
+      this.clearActiveEncounter();
+      return null;
     }
+  }
+  saveActiveEncounter(enc) {
+    this.atomicWriteJson(this.activeFile, enc);
+  }
+  clearActiveEncounter() {
+    try {
+      if (fs3.existsSync(this.activeFile)) {
+        fs3.unlinkSync(this.activeFile);
+      }
+    } catch (_) {
+    }
+  }
+  getCooldownStatus() {
+    const s = this.loadSession();
+    const enc = this.getActiveEncounter();
+    const now = Date.now();
+    const spawnRem = typeof s.lastSpawnAt === "number" ? Math.max(0, SPAWN_COOLDOWN_MS - (now - s.lastSpawnAt)) : 0;
+    const manualRem = typeof s.lastManualSpawnAt === "number" ? Math.max(0, MANUAL_SPAWN_COOLDOWN_MS - (now - s.lastManualSpawnAt)) : 0;
+    const lastThrow = enc?.lastThrowAt ?? s.lastThrowAt;
+    const catchRem = typeof lastThrow === "number" ? Math.max(0, CATCH_COOLDOWN_MS - (now - lastThrow)) : 0;
+    const expiresRem = enc ? Math.max(0, enc.expiresAt - now) : 0;
+    return {
+      spawnReadyInSec: Math.ceil(spawnRem / 1e3),
+      manualSpawnReadyInSec: Math.ceil(manualRem / 1e3),
+      catchReadyInSec: Math.ceil(catchRem / 1e3),
+      activeExpiresInSec: Math.ceil(expiresRem / 1e3)
+    };
   }
   getSession() {
     this.session = this.loadSession();
@@ -2153,10 +2372,33 @@ var WordTracker = class {
     this.session.targetWords = Math.max(1, count);
     this.saveSession();
   }
+  maybeAwardItemDrop(wordCount) {
+    const prev = this.session.dropWordsProgress || 0;
+    const total = prev + wordCount;
+    if (total < DROP_INTERVAL_WORDS) {
+      this.session.dropWordsProgress = total;
+      return;
+    }
+    this.session.dropWordsProgress = total % DROP_INTERVAL_WORDS;
+    const trainer = this.saveManager.loadTrainer();
+    const roll = Math.random();
+    let itemId = "pokeball";
+    if (roll < 0.05) itemId = "ultraball";
+    else if (roll < 0.17) itemId = "greatball";
+    else if (roll < 0.28) itemId = "razzberry";
+    trainer.inventory[itemId] = (trainer.inventory[itemId] || 0) + 1;
+    this.saveManager.saveNow(trainer);
+    const item = ITEMS_DATABASE[itemId];
+    const colorMode = detectColorMode();
+    const dim = colorMode === "none" ? "" : C.dim;
+    const cyan = colorMode === "none" ? "" : C.cyan;
+    const reset = colorMode === "none" ? "" : C.reset;
+    console.log(`${dim}  [Drop] Found +1 ${cyan}${item?.name || itemId}${reset}${dim} (${trainer.inventory[itemId]} total)${reset}`);
+  }
   /**
    * Process a command or text string executed in terminal.
-   * Always spawns at most ONE Pokemon per trigger and coordinates via an atomic lock file
-   * so concurrent hooks or watcher instances never double-spawn.
+   * Always spawns at most ONE wild Pokemon per trigger, respects cooldowns and active encounters,
+   * and coordinates via an atomic lock file so concurrent hooks never double-spawn.
    */
   async processInput(text) {
     if (!text) return false;
@@ -2172,10 +2414,16 @@ var WordTracker = class {
     this.session.wordsTyped += wordCount;
     this.session.totalWords += wordCount;
     this.session.lastCommand = trimmed;
+    this.maybeAwardItemDrop(wordCount);
     if (this.session.wordsTyped >= this.session.targetWords) {
       this.session.wordsTyped = this.session.wordsTyped % this.session.targetWords;
+      const existing = this.getActiveEncounter();
+      if (existing) {
+        this.saveSession();
+        return false;
+      }
       const now = Date.now();
-      const cooldownHit = typeof this.session.lastSpawnAt === "number" && now - this.session.lastSpawnAt < 1200;
+      const cooldownHit = typeof this.session.lastSpawnAt === "number" && now - this.session.lastSpawnAt < SPAWN_COOLDOWN_MS;
       if (this.activeSpawn || cooldownHit) {
         this.saveSession();
         return false;
@@ -2185,16 +2433,14 @@ var WordTracker = class {
         return false;
       }
       const locked = this.loadSession();
-      if (typeof locked.lastSpawnAt === "number" && Date.now() - locked.lastSpawnAt < 1200) {
+      if (typeof locked.lastSpawnAt === "number" && Date.now() - locked.lastSpawnAt < SPAWN_COOLDOWN_MS) {
         this.releaseSpawnLock();
         return false;
       }
-      this.session.totalSpawns += 1;
-      this.session.lastSpawnAt = Date.now();
       this.saveSession();
       this.activeSpawn = true;
       try {
-        await this.triggerTerminalSpawn();
+        await this.createWildEncounter(false);
         return true;
       } finally {
         this.activeSpawn = false;
@@ -2205,33 +2451,151 @@ var WordTracker = class {
     return false;
   }
   /**
-   * Spawns wild Pokémon directly into the terminal output
+   * Manually summon a wild Pokemon encounter (respects active encounter + manual spawn cooldown).
    */
-  async triggerTerminalSpawn() {
+  async triggerTerminalSpawn(isManual = true) {
+    const colorMode = detectColorMode();
+    const yellow = colorMode === "none" ? "" : C.yellow;
+    const cyan = colorMode === "none" ? "" : C.cyan;
+    const dim = colorMode === "none" ? "" : C.dim;
+    const reset = colorMode === "none" ? "" : C.reset;
+    const existing = this.getActiveEncounter();
+    if (existing) {
+      const ttl = formatDuration(existing.expiresAt - Date.now());
+      console.log(`
+${yellow}A wild ${existing.species.name} (Lv.${existing.pokemon.level}) is already waiting!${reset}`);
+      console.log(`${dim}Attempts left: ${existing.turnsRemaining}/${existing.maxTurns} | Flees in: ${ttl}${reset}`);
+      console.log(`Run ${cyan}pokecode catch${reset}, ${cyan}pokecode berry${reset}, or ${cyan}pokecode flee${reset}.
+`);
+      return false;
+    }
+    this.session = this.loadSession();
+    if (isManual) {
+      const now = Date.now();
+      const rem = typeof this.session.lastManualSpawnAt === "number" ? MANUAL_SPAWN_COOLDOWN_MS - (now - this.session.lastManualSpawnAt) : 0;
+      if (rem > 0) {
+        console.log(`
+${yellow}Spawn cooldown active!${reset} Wait ${cyan}${Math.ceil(rem / 1e3)}s${reset} before summoning another wild Pokemon.
+`);
+        return false;
+      }
+    }
+    if (!this.acquireSpawnLock()) {
+      console.log(`
+${dim}Another encounter is spawning right now. Try again in a moment.${reset}
+`);
+      return false;
+    }
+    try {
+      await this.createWildEncounter(isManual);
+      return true;
+    } finally {
+      this.releaseSpawnLock();
+    }
+  }
+  async createWildEncounter(isManual) {
     const trainer = this.saveManager.loadTrainer();
     const streak = Math.min(100, Math.floor(this.session.totalWords / 4));
-    const encounter = this.spawnEngine.generateEncounter(trainer, streak);
-    const pokemon = encounter.pokemon;
-    const species = encounter.species;
-    const ballType = (trainer.inventory["pokeball"] || 0) > 0 ? "pokeball" : "greatball";
-    const hasBall = (trainer.inventory[ballType] || 0) > 0;
-    let caught = false;
-    if (hasBall) {
-      trainer.inventory[ballType] -= 1;
-      const catchResult = this.spawnEngine.attemptCatch(encounter, 1.2);
-      caught = catchResult.success;
-    } else {
-      trainer.inventory["pokeball"] = 5;
-      caught = true;
+    const baseEnc = this.spawnEngine.generateEncounter(trainer, streak);
+    const { pokemon, species } = baseEnc;
+    const maxTurns = MAX_TURNS_BY_RARITY[species.rarity] ?? 4;
+    const now = Date.now();
+    const active = {
+      encounterId: baseEnc.encounterId,
+      pokemon,
+      species,
+      turnsRemaining: maxTurns,
+      maxTurns,
+      berryMultiplier: 1,
+      spawnedAt: now,
+      expiresAt: now + ENCOUNTER_TTL_MS
+    };
+    const entry = trainer.pokedex[species.id] || {
+      speciesId: species.id,
+      seen: true,
+      caught: false,
+      caughtCount: 0,
+      shinyCaught: false
+    };
+    entry.seen = true;
+    trainer.pokedex[species.id] = entry;
+    this.saveManager.saveNow(trainer);
+    this.session.totalSpawns += 1;
+    this.session.lastSpawnAt = now;
+    if (isManual) {
+      this.session.lastManualSpawnAt = now;
     }
+    this.saveSession();
+    this.saveActiveEncounter(active);
+    await this.renderEncounterBanner(active, trainer.inventory);
+    this.sendDesktopNotification(species.name, pokemon.level, pokemon.isShiny);
+  }
+  /**
+   * Throw a Poke Ball at the currently active wild encounter.
+   */
+  async catchActive(ballInput) {
+    const active = this.getActiveEncounter();
+    if (!active) {
+      return {
+        ok: false,
+        caught: false,
+        fled: false,
+        message: "No wild Pokemon is currently here. Type to spawn one or run: pokecode spawn"
+      };
+    }
+    const now = Date.now();
+    const lastThrow = active.lastThrowAt ?? this.loadSession().lastThrowAt;
+    if (typeof lastThrow === "number" && now - lastThrow < CATCH_COOLDOWN_MS) {
+      const waitSec = Math.ceil((CATCH_COOLDOWN_MS - (now - lastThrow)) / 1e3);
+      return {
+        ok: false,
+        caught: false,
+        fled: false,
+        cooldownSec: waitSec,
+        message: `Catch cooldown! Wait ${waitSec}s before throwing another ball.`
+      };
+    }
+    const key = (ballInput || "pokeball").toLowerCase().trim();
+    const ballId = BALL_ALIASES[key];
+    if (!ballId || !ITEMS_DATABASE[ballId] || ITEMS_DATABASE[ballId].category !== "BALL") {
+      return {
+        ok: false,
+        caught: false,
+        fled: false,
+        message: `Unknown ball "${ballInput}". Use: pokeball (pb), greatball (gb), ultraball (ub), or masterball (mb).`
+      };
+    }
+    const trainer = this.saveManager.loadTrainer();
+    const owned = trainer.inventory[ballId] || 0;
+    if (owned <= 0) {
+      return {
+        ok: false,
+        caught: false,
+        fled: false,
+        message: `You have 0 ${ITEMS_DATABASE[ballId].name}s! Type more commands to earn item drops.`
+      };
+    }
+    const ball = ITEMS_DATABASE[ballId];
+    trainer.inventory[ballId] = owned - 1;
+    const ballMult = ball.catchBonus || 1;
+    const berryMult = active.berryMultiplier || 1;
+    const effectiveRate = computeTerminalCatchRate(active.species, ballMult, berryMult);
+    this.session = this.loadSession();
+    this.session.lastThrowAt = now;
+    active.lastThrowAt = now;
+    const berryLabel = active.berryName ? ` + ${active.berryName}` : "";
+    active.berryMultiplier = 1;
+    active.berryName = void 0;
+    const roll = Math.random() * 100;
+    const caught = ballMult >= 999 || roll <= effectiveRate;
     if (caught) {
       if (trainer.party.length < 6) {
-        trainer.party.push(pokemon);
+        trainer.party.push(active.pokemon);
       } else {
-        trainer.box.push(pokemon);
+        trainer.box.push(active.pokemon);
       }
-      const pEntry = trainer.pokedex[pokemon.speciesId] || {
-        speciesId: pokemon.speciesId,
+      const pEntry = trainer.pokedex[active.pokemon.speciesId] || {
+        speciesId: active.pokemon.speciesId,
         seen: true,
         caught: false,
         caughtCount: 0,
@@ -2240,29 +2604,119 @@ var WordTracker = class {
       pEntry.seen = true;
       pEntry.caught = true;
       pEntry.caughtCount += 1;
-      if (pokemon.isShiny) pEntry.shinyCaught = true;
-      trainer.pokedex[pokemon.speciesId] = pEntry;
+      if (!pEntry.firstCaughtAt) pEntry.firstCaughtAt = now;
+      if (active.pokemon.isShiny) pEntry.shinyCaught = true;
+      trainer.pokedex[active.pokemon.speciesId] = pEntry;
+      let extra = "";
       const buddy = trainer.party.find((p) => p.instanceId === trainer.activeBuddyId) || trainer.party[0];
-      let levelUpMsg = "";
       if (buddy) {
-        const xpGain = Math.floor(species.baseXpYield * 0.7);
+        const xpGain = Math.floor(active.species.baseXpYield * 0.7);
         const lvlRes = this.evolutionEngine.addXp(buddy, xpGain);
         if (lvlRes.evolved && lvlRes.newSpecies) {
-          levelUpMsg = `WHAT?! ${buddy.nickname} evolved into ${lvlRes.newSpecies.name}!`;
+          extra = ` WHAT?! ${buddy.nickname} evolved into ${lvlRes.newSpecies.name}!`;
         } else if (lvlRes.leveledUp) {
-          levelUpMsg = `[LEVEL UP] ${buddy.nickname} grew to Lv. ${buddy.level}!`;
+          extra = ` [LEVEL UP] ${buddy.nickname} grew to Lv. ${buddy.level}!`;
         }
       }
+      this.session.totalCaught = (this.session.totalCaught || 0) + 1;
+      this.saveSession();
       this.saveManager.saveNow(trainer);
-      await this.renderSpawnBanner(encounter, caught, levelUpMsg);
-      this.sendDesktopNotification(species.name, pokemon.level, pokemon.isShiny);
-    } else {
-      await this.renderSpawnBanner(encounter, false);
-      this.sendDesktopNotification(species.name, pokemon.level, pokemon.isShiny, false);
+      this.clearActiveEncounter();
+      return {
+        ok: true,
+        caught: true,
+        fled: false,
+        catchRatePct: effectiveRate,
+        ballUsed: ball.name,
+        message: `${ball.icon} Threw ${ball.name}${berryLabel} (${effectiveRate}% odds)... Gotcha! ${active.species.name} was caught!${extra}`
+      };
     }
+    active.turnsRemaining -= 1;
+    const fleeChance = FLEE_CHANCE_BY_RARITY[active.species.rarity] ?? 0.25;
+    const fled = active.turnsRemaining <= 0 || Math.random() < fleeChance;
+    this.saveSession();
+    this.saveManager.saveNow(trainer);
+    if (fled) {
+      this.clearActiveEncounter();
+      return {
+        ok: true,
+        caught: false,
+        fled: true,
+        catchRatePct: effectiveRate,
+        ballUsed: ball.name,
+        message: `${ball.icon} Threw ${ball.name}${berryLabel} (${effectiveRate}% odds)... Oh no! ${active.species.name} broke free and fled!`
+      };
+    }
+    this.saveActiveEncounter(active);
+    return {
+      ok: true,
+      caught: false,
+      fled: false,
+      catchRatePct: effectiveRate,
+      ballUsed: ball.name,
+      message: `${ball.icon} Threw ${ball.name}${berryLabel} (${effectiveRate}% odds)... Aargh! So close! (${active.turnsRemaining}/${active.maxTurns} attempts left, ${Math.ceil(CATCH_COOLDOWN_MS / 1e3)}s cooldown)`
+    };
   }
-  async renderSpawnBanner(encounter, caught, extraMsg = "") {
-    const { pokemon, species } = encounter;
+  /**
+   * Feed a berry to the active wild Pokemon to calm it and boost catch odds for the next throw.
+   */
+  useBerry(berryInput) {
+    const active = this.getActiveEncounter();
+    if (!active) {
+      return {
+        ok: false,
+        message: "No wild Pokemon is currently here to feed."
+      };
+    }
+    if (active.berryMultiplier > 1) {
+      return {
+        ok: false,
+        message: `${active.species.name} is already calmed by a ${active.berryName}! Throw a ball first.`
+      };
+    }
+    const key = (berryInput || "razzberry").toLowerCase().trim();
+    const berryId = BERRY_ALIASES[key];
+    if (!berryId || !ITEMS_DATABASE[berryId] || ITEMS_DATABASE[berryId].category !== "BERRY") {
+      return {
+        ok: false,
+        message: `Unknown berry "${berryInput}". Use: razzberry (rz) or goldenrazz (gr).`
+      };
+    }
+    const trainer = this.saveManager.loadTrainer();
+    const owned = trainer.inventory[berryId] || 0;
+    if (owned <= 0) {
+      return {
+        ok: false,
+        message: `You have 0 ${ITEMS_DATABASE[berryId].name}s!`
+      };
+    }
+    const berry = ITEMS_DATABASE[berryId];
+    trainer.inventory[berryId] = owned - 1;
+    active.berryMultiplier = berryId === "goldenrazz" ? 2.2 : 1.35;
+    active.berryName = berry.name;
+    this.saveManager.saveNow(trainer);
+    this.saveActiveEncounter(active);
+    const newRate = computeTerminalCatchRate(active.species, 1, active.berryMultiplier);
+    return {
+      ok: true,
+      berryUsed: berry.name,
+      catchRatePct: newRate,
+      message: `${berry.icon} Fed ${berry.name} to ${active.species.name}! Next throw boosted (Poke Ball odds: ${newRate}%).`
+    };
+  }
+  /**
+   * Walk away from the active wild encounter.
+   */
+  fleeEncounter() {
+    const active = this.getActiveEncounter();
+    if (!active) {
+      return { fled: false, message: "No active wild encounter to flee from." };
+    }
+    this.clearActiveEncounter();
+    return { fled: true, message: `Got away safely from wild ${active.species.name}.` };
+  }
+  async renderEncounterBanner(active, inventory) {
+    const { pokemon, species } = active;
     const primaryType = species.types[0] || "Normal";
     const borderRgb = pokemon.isShiny ? [250, 214, 78] : TYPE_RGB[primaryType] || [229, 192, 123];
     const colorMode = detectColorMode();
@@ -2274,10 +2728,9 @@ var WordTracker = class {
     const cyan = colorMode === "none" ? "" : C.cyan;
     const yellow = colorMode === "none" ? "" : C.yellow;
     const green = colorMode === "none" ? "" : C.green;
-    const red = colorMode === "none" ? "" : C.red;
     const shinyTag = pokemon.isShiny ? ` ${yellow}${bold}[SHINY]${reset}` : "";
     const termCols = process.stdout.columns || 84;
-    const innerBoxW = Math.min(80, Math.max(52, termCols - 4));
+    const innerBoxW = Math.min(80, Math.max(56, termCols - 4));
     const artInnerW = Math.min(68, innerBoxW - 8);
     const spriteLines = await getAsciiSpriteAsync(species.id, {
       width: artInnerW,
@@ -2310,32 +2763,34 @@ var WordTracker = class {
       const c = colorMode === "256" ? cyan : rgbFg(TYPE_RGB[t] || [220, 220, 220]);
       return `${c}${bold}${t}${reset}`;
     }).join(`${dim}/${reset}`);
+    const pbRate = computeTerminalCatchRate(species, 1, active.berryMultiplier);
+    const pbCount = inventory.pokeball || 0;
+    const gbCount = inventory.greatball || 0;
+    const ubCount = inventory.ultraball || 0;
+    const rzCount = inventory.razzberry || 0;
+    const ttl = formatDuration(active.expiresAt - Date.now());
     console.log("");
     console.log(`${border}\u2554${hr}\u2557${reset}`);
-    console.log(padLine(`  ${bold}${border}WILD POKEMON ENCOUNTER!${reset} ${dim}(8 Words Typed in Terminal)${reset}`));
+    console.log(padLine(`  ${bold}${border}WILD POKEMON APPEARED!${reset} ${dim}(Flees in ${ttl})${reset}`));
     console.log(`${border}\u2560${hr}\u2563${reset}`);
     for (const line of spriteLines) {
       console.log(centerLine(line));
     }
     console.log(`${border}\u2560${hr}\u2563${reset}`);
     console.log(padLine(`  ${bold}${white}#${String(species.id).padStart(3, "0")} ${species.name}${reset}${shinyTag}  ${cyan}Lv.${pokemon.level}${reset}  ${dim}|${reset}  ${typeBadges}  ${dim}|${reset}  ${species.rarity}`));
-    console.log(padLine(`  ${dim}HP:${reset} ${pokemon.stats.hp}/${pokemon.stats.maxHp}  ${dim}|${reset}  ${dim}Words:${reset} ${yellow}${this.session.totalWords}${reset}  ${dim}|${reset}  ${dim}Spawns:${reset} ${green}${this.session.totalSpawns}${reset}`));
-    console.log(padLine(
-      caught ? `  ${red}[PB]${reset} ${bold}Threw Poke Ball...${reset} ${green}${bold}Gotcha! ${species.name} was caught!${reset}` : `  ${red}[PB]${reset} ${dim}Threw Poke Ball... Oh no! ${species.name} escaped!${reset}`
-    ));
-    if (extraMsg) {
-      console.log(padLine(`  ${cyan}${bold}${extraMsg}${reset}`));
-    }
+    console.log(padLine(`  ${dim}HP:${reset} ${pokemon.stats.hp}/${pokemon.stats.maxHp}  ${dim}|${reset}  ${dim}Catch (PB):${reset} ${yellow}${pbRate}%${reset}  ${dim}|${reset}  ${dim}Attempts:${reset} ${green}${active.turnsRemaining}/${active.maxTurns}${reset}`));
+    console.log(padLine(`  ${dim}Bag:${reset} [PB]${pbCount} [GB]${gbCount} [UB]${ubCount} [RZ]${rzCount}  ${dim}|${reset}  ${dim}Spawns:${reset} ${this.session.totalSpawns}`));
+    console.log(padLine(`  ${green}pokecode catch [pb|gb|ub|mb]${reset}  ${dim}|${reset}  ${cyan}pokecode berry [rz|gr]${reset}  ${dim}|${reset}  ${dim}pokecode flee${reset}`));
     console.log(`${border}\u255A${hr}\u255D${reset}
 `);
   }
-  sendDesktopNotification(pokemonName, level, isShiny, caught = true) {
+  sendDesktopNotification(pokemonName, level, isShiny) {
     const title = `VS POKECODE: Wild ${pokemonName}!`;
     const shinyStr = isShiny ? " [Shiny]" : "";
-    const body = caught ? `A wild Lv.${level} ${pokemonName}${shinyStr} appeared and was caught in your Poke Ball!` : `A wild Lv.${level} ${pokemonName}${shinyStr} appeared, but fled!`;
+    const body = `A wild Lv.${level} ${pokemonName}${shinyStr} appeared! Run 'pokecode catch' to catch it.`;
     try {
       if (process.platform === "linux" && (process.env.DISPLAY || process.env.WAYLAND_DISPLAY)) {
-        const child = (0, import_child_process.execFile)("notify-send", ["-t", "3000", title, body], () => {
+        const child = (0, import_child_process.execFile)("notify-send", ["-t", "3500", title, body], () => {
         });
         child.on("error", () => {
         });
@@ -2599,6 +3054,8 @@ end
 
 // src/terminal/interactive-watcher.ts
 var readline = __toESM(require("readline"));
+
+// src/terminal/commands.ts
 var C2 = {
   reset: "\x1B[0m",
   bold: "\x1B[1m",
@@ -2611,149 +3068,235 @@ var C2 = {
   cyan: "\x1B[36m",
   white: "\x1B[37m"
 };
-function startInteractiveWatcher() {
-  const tracker = new WordTracker();
-  tracker.setEnabled(true);
-  console.log(`
-${C2.bold}${C2.cyan}\u2554\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2557${C2.reset}`);
-  console.log(`${C2.bold}${C2.cyan}\u2551   VS POKECODE - Interactive Terminal Typing Mode              \u2551${C2.reset}`);
-  console.log(`${C2.bold}${C2.cyan}\u255A\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u255D${C2.reset}`);
-  console.log(`${C2.dim}Type any text or code below. Every 8 words, a wild Pokemon spawns!${C2.reset}`);
-  console.log(`${C2.dim}Press Ctrl+C or type 'exit' to quit.${C2.reset}
+function printHelp(banner = "") {
+  if (banner) console.log(banner);
+  console.log(`${C2.bold}CATCHING & ENCOUNTERS:${C2.reset}`);
+  console.log(`  ${C2.green}pokecode spawn${C2.reset}              Summon a wild Pokemon encounter (10s cooldown)`);
+  console.log(`  ${C2.green}pokecode catch [ball]${C2.reset}       Throw a ball at the active wild Pokemon (3s cooldown)`);
+  console.log(`                              ${C2.dim}Balls: pokeball (pb), greatball (gb), ultraball (ub), masterball (mb)${C2.reset}`);
+  console.log(`  ${C2.green}pokecode berry [type]${C2.reset}       Calm the wild Pokemon for higher catch odds`);
+  console.log(`                              ${C2.dim}Berries: razzberry (rz), goldenrazz (gr)${C2.reset}`);
+  console.log(`  ${C2.green}pokecode flee${C2.reset}               Walk away from the active wild encounter
 `);
-  const rl = readline.createInterface({
-    input: process.stdin,
-    output: process.stdout,
-    prompt: `${C2.green}pokecode > ${C2.reset}`
-  });
-  let queue = Promise.resolve();
-  let closing = false;
-  let exitRequested = false;
-  rl.prompt();
-  rl.on("line", (line) => {
-    if (exitRequested) return;
-    const trimmed = line.trim();
-    if (trimmed.toLowerCase() === "exit" || trimmed.toLowerCase() === "quit") {
-      exitRequested = true;
-      closing = true;
-      rl.close();
-      return;
-    }
-    queue = queue.then(async () => {
-      if (trimmed.length > 0) {
-        const words = trimmed.split(/\s+/).filter((w) => w.length > 0);
-        const session = tracker.getSession();
-        const currentWords = session.wordsTyped;
-        const target = session.targetWords || 8;
-        console.log(`${C2.dim}Typed ${words.length} words. Progress: [${(currentWords + words.length) % target}/${target} words]${C2.reset}`);
-        await tracker.processInput(line);
-      }
-      if (!closing) {
-        rl.prompt();
-      }
-    }).catch((err) => {
-      console.error(`${C2.red}Error processing input: ${err?.message || err}${C2.reset}`);
-      if (!closing) {
-        rl.prompt();
-      }
-    });
-  });
-  rl.on("close", () => {
-    closing = true;
-    queue.finally(() => {
-      console.log(`
-${C2.yellow}Trainer session paused! Your progress is saved.${C2.reset}
+  console.log(`${C2.bold}POKEDEX & SEARCH:${C2.reset}`);
+  console.log(`  ${C2.green}pokecode dex [filter]${C2.reset}       View your Pokedex (filters: all, caught, seen, missing)`);
+  console.log(`  ${C2.green}pokecode dex <name|id>${C2.reset}      View a Pokemon's Pokedex entry & your catch status`);
+  console.log(`  ${C2.green}pokecode search <name|id>${C2.reset}   Search any Pokemon (1-1025+) with stats, lore & ASCII art`);
+  console.log(`  ${C2.green}pokecode ascii <name|id>${C2.reset}    Render any Pokemon as real-time 3D-shaded ASCII art`);
+  console.log(`                              ${C2.dim}Flags: --shiny, --style=depth|color|mono, --width=N, --no-bg, --no-glow, --no-edges${C2.reset}
 `);
-      process.exit(0);
-    });
-  });
-}
-
-// src/terminal/cli.ts
-var import_child_process2 = require("child_process");
-var path5 = __toESM(require("path"));
-var http2 = __toESM(require("http"));
-var fs5 = __toESM(require("fs"));
-var os5 = __toESM(require("os"));
-var C3 = {
-  reset: "\x1B[0m",
-  bold: "\x1B[1m",
-  dim: "\x1B[2m",
-  red: "\x1B[31m",
-  green: "\x1B[32m",
-  yellow: "\x1B[33m",
-  blue: "\x1B[34m",
-  magenta: "\x1B[35m",
-  cyan: "\x1B[36m",
-  white: "\x1B[37m"
-};
-var BANNER = `
-${C3.red}${C3.bold}\u2588\u2588\u2557   \u2588\u2588\u2557\u2588\u2588\u2588\u2588\u2588\u2588\u2588\u2557    ${C3.yellow}\u2588\u2588\u2588\u2588\u2588\u2588\u2557  \u2588\u2588\u2588\u2588\u2588\u2588\u2557 \u2588\u2588\u2557  \u2588\u2588\u2557\u2588\u2588\u2588\u2588\u2588\u2588\u2588\u2557 \u2588\u2588\u2588\u2588\u2588\u2588\u2557 \u2588\u2588\u2588\u2588\u2588\u2588\u2557 \u2588\u2588\u2588\u2588\u2588\u2588\u2557\u2588\u2588\u2588\u2588\u2588\u2588\u2588\u2557
-${C3.red}${C3.bold}\u2588\u2588\u2551   \u2588\u2588\u2551\u2588\u2588\u2554\u2550\u2550\u2550\u2550\u255D    ${C3.yellow}\u2588\u2588\u2554\u2550\u2550\u2588\u2588\u2557\u2588\u2588\u2554\u2550\u2550\u2550\u2588\u2588\u2557\u2588\u2588\u2551 \u2588\u2588\u2554\u255D\u2588\u2588\u2554\u2550\u2550\u2550\u2550\u255D\u2588\u2588\u2554\u2550\u2550\u2550\u2550\u255D\u2588\u2588\u2554\u2550\u2550\u2550\u2588\u2588\u2557\u2588\u2588\u2554\u2550\u2550\u2588\u2588\u2557\u2588\u2588\u2554\u2550\u2550\u2550\u2550\u255D
-${C3.white}${C3.bold}\u2588\u2588\u2551   \u2588\u2588\u2551\u2588\u2588\u2588\u2588\u2588\u2588\u2588\u2557    ${C3.yellow}\u2588\u2588\u2588\u2588\u2588\u2588\u2554\u255D\u2588\u2588\u2551   \u2588\u2588\u2551\u2588\u2588\u2588\u2588\u2588\u2554\u255D \u2588\u2588\u2588\u2588\u2588\u2557  \u2588\u2588\u2551     \u2588\u2588\u2551   \u2588\u2588\u2551\u2588\u2588\u2551  \u2588\u2588\u2551\u2588\u2588\u2588\u2588\u2588\u2557  
-${C3.white}${C3.bold}\u255A\u2588\u2588\u2557 \u2588\u2588\u2554\u255D\u255A\u2550\u2550\u2550\u2550\u2588\u2588\u2551    ${C3.yellow}\u2588\u2588\u2554\u2550\u2550\u2550\u255D \u2588\u2588\u2551   \u2588\u2588\u2551\u2588\u2588\u2554\u2550\u2588\u2588\u2557 \u2588\u2588\u2554\u2550\u2550\u255D  \u2588\u2588\u2551     \u2588\u2588\u2551   \u2588\u2588\u2551\u2588\u2588\u2551  \u2588\u2588\u2551\u2588\u2588\u2554\u2550\u2550\u255D  
-${C3.cyan}${C3.bold} \u255A\u2588\u2588\u2588\u2588\u2554\u255D \u2588\u2588\u2588\u2588\u2588\u2588\u2588\u2551    ${C3.yellow}\u2588\u2588\u2551     \u255A\u2588\u2588\u2588\u2588\u2588\u2588\u2554\u255D\u2588\u2588\u2551  \u2588\u2588\u2557\u2588\u2588\u2588\u2588\u2588\u2588\u2588\u2557\u255A\u2588\u2588\u2588\u2588\u2588\u2588\u2557\u255A\u2588\u2588\u2588\u2588\u2588\u2588\u2554\u255D\u2588\u2588\u2588\u2588\u2588\u2588\u2554\u255D\u2588\u2588\u2588\u2588\u2588\u2588\u2588\u2557
-${C3.cyan}${C3.bold}  \u255A\u2550\u2550\u2550\u255D  \u255A\u2550\u2550\u2550\u2550\u2550\u2550\u255D    ${C3.yellow}\u255A\u2550\u255D      \u255A\u2550\u2550\u2550\u2550\u2550\u255D \u255A\u2550\u255D  \u255A\u2550\u255D\u255A\u2550\u2550\u2550\u2550\u2550\u2550\u255D \u255A\u2550\u2550\u2550\u2550\u2550\u255D \u255A\u2550\u2550\u2550\u2550\u2550\u255D \u255A\u2550\u2550\u2550\u2550\u2550\u255D \u255A\u2550\u2550\u2550\u2550\u2550\u2550\u255D${C3.reset}
-                                                                  ${C3.dim}v0.2.2${C3.reset}
-`;
-function showHelp() {
-  console.log(BANNER);
-  console.log(`${C3.bold}TERMINAL PLUGIN & COMPANION:${C3.reset}`);
-  console.log(`  ${C3.green}pokecode on${C3.reset}             Enable shell plugin for bash, zsh, and/or fish (spawns every 8 words!)`);
-  console.log(`                           ${C3.dim}Optional: --shell=auto|bash|zsh|fish${C3.reset}`);
-  console.log(`  ${C3.green}pokecode off${C3.reset}            Disable shell plugin across bash, zsh, and fish`);
-  console.log(`  ${C3.green}pokecode watch${C3.reset}          Interactive typing mode (spawns every 8 words in console)`);
-  console.log(`  ${C3.green}pokecode spawn${C3.reset}          Summon a wild Pok\xE9mon encounter immediately`);
-  console.log(`  ${C3.green}pokecode ascii <name|id>${C3.reset} Render any Pok\xE9mon (1-1025+) as real-time ASCII art`);
-  console.log(`                           ${C3.dim}Flags: --shiny, --style=depth|color|mono, --width=N, --no-bg, --no-glow, --no-edges${C3.reset}`);
-  console.log(`  ${C3.green}pokecode stats${C3.reset}          View your live Pok\xE9mon trainer card & keystrokes`);
-  console.log(`  ${C3.green}pokecode dex${C3.reset}            Display your Pok\xE9dex discoveries & caught Pok\xE9mon`);
-  console.log(`  ${C3.green}pokecode doctor${C3.reset}         Check Node, shell hooks, cache, colors, and VS Code setup`);
-  console.log(`  ${C3.green}pokecode web${C3.reset}            Launch the browser visual preview`);
-  console.log(`  ${C3.green}pokecode code [dir]${C3.reset}     Launch VS Code with PokeCode ready
+  console.log(`${C2.bold}PROGRESS & MODE:${C2.reset}`);
+  console.log(`  ${C2.green}pokecode watch${C2.reset}              Interactive typing mode (supports catch, berry, flee, dex, search, help)`);
+  console.log(`  ${C2.green}pokecode stats${C2.reset}              View trainer card, inventory, active encounter & cooldowns`);
+  console.log(`  ${C2.green}pokecode on [--shell=...]${C2.reset}   Enable shell hooks (bash/zsh/fish; spawns every 8 words, 30s cooldown)`);
+  console.log(`  ${C2.green}pokecode off${C2.reset}                Disable shell hooks across bash, zsh, and fish
+`);
+  console.log(`${C2.bold}TOOLS & SETUP:${C2.reset}`);
+  console.log(`  ${C2.green}pokecode doctor${C2.reset}             Check Node.js, shell hooks, cache, color mode & cooldowns`);
+  console.log(`  ${C2.green}pokecode web${C2.reset}                Launch browser preview on http://localhost:3000`);
+  console.log(`  ${C2.green}pokecode code [dir]${C2.reset}         Launch VS Code with VS POKECODE`);
+  console.log(`  ${C2.green}pokecode help${C2.reset}               Show this help guide
 `);
 }
-function showStats() {
-  console.log(BANNER);
+function printStats(banner = "") {
+  if (banner) console.log(banner);
   const sm = new SaveManager();
   const trainer = sm.loadTrainer();
   const tracker = new WordTracker();
   const session = tracker.getSession();
+  const cd = tracker.getCooldownStatus();
+  const active = tracker.getActiveEncounter();
   const buddy = trainer.party.find((p) => p.instanceId === trainer.activeBuddyId) || trainer.party[0];
-  console.log(`${C3.bold}${C3.cyan}\u2554\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2557${C3.reset}`);
-  console.log(`${C3.bold}${C3.cyan}\u2551                    TRAINER CARD                               \u2551${C3.reset}`);
-  console.log(`${C3.bold}${C3.cyan}\u255A\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u255D${C3.reset}`);
-  console.log(`  ${C3.bold}Trainer:${C3.reset}     ${trainer.name} (${trainer.title})`);
-  console.log(`  ${C3.bold}Level:${C3.reset}       ${C3.yellow}Lv. ${trainer.level}${C3.reset} (${trainer.totalXp} Total EXP)`);
-  console.log(`  ${C3.bold}Words Typed:${C3.reset} ${C3.green}${session.totalWords} words${C3.reset} | ${C3.yellow}${session.totalSpawns} Pok\xE9mon spawned${C3.reset}`);
-  console.log(`  ${C3.bold}Next Spawn:${C3.reset}  ${session.wordsTyped} / ${session.targetWords} words typed`);
-  if (buddy) {
-    const shiny = buddy.isShiny ? " [SHINY]" : "";
-    console.log(`  ${C3.bold}Companion:${C3.reset}   ${C3.magenta}${buddy.nickname}${shiny}${C3.reset} (Lv. ${buddy.level} | ${buddy.types.join("/")})`);
-    console.log(`  ${C3.bold}Buddy EXP:${C3.reset}   ${buddy.currentXp} / ${buddy.xpToNextLevel} to next level`);
-  }
-  console.log(`  ${C3.bold}Poke Bag:${C3.reset}    [PB] ${trainer.inventory.pokeball || 0} Poke Balls | [GB] ${trainer.inventory.greatball || 0} Great | [UB] ${trainer.inventory.ultraball || 0} Ultra`);
-  console.log(`  ${C3.bold}Party:${C3.reset}       ${trainer.party.length} / 6 Pokemon (${trainer.box?.length || 0} in PC storage)
-`);
-}
-function showDex() {
-  console.log(BANNER);
-  const sm = new SaveManager();
-  const trainer = sm.loadTrainer();
   const entries = Object.values(trainer.pokedex);
   const caughtCount = entries.filter((e) => e.caught).length;
-  console.log(`${C3.bold}${C3.cyan}\u2554\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2557${C3.reset}`);
-  console.log(`${C3.bold}${C3.cyan}\u2551                  POKEDEX ARCHIVE                              \u2551${C3.reset}`);
-  console.log(`${C3.bold}${C3.cyan}\u255A\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u255D${C3.reset}`);
-  console.log(`  ${C3.bold}Completion:${C3.reset} ${C3.green}${caughtCount} Caught${C3.reset} / ${entries.length} Seen
+  console.log(`${C2.bold}${C2.cyan}\u2554\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2557${C2.reset}`);
+  console.log(`${C2.bold}${C2.cyan}\u2551                    TRAINER CARD                               \u2551${C2.reset}`);
+  console.log(`${C2.bold}${C2.cyan}\u255A\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u255D${C2.reset}`);
+  console.log(`  ${C2.bold}Trainer:${C2.reset}       ${trainer.name} (${trainer.title})`);
+  console.log(`  ${C2.bold}Level:${C2.reset}         ${C2.yellow}Lv. ${trainer.level}${C2.reset} (${trainer.totalXp} Total EXP)`);
+  console.log(`  ${C2.bold}Words Typed:${C2.reset}   ${C2.green}${session.totalWords} words${C2.reset} | ${C2.yellow}${session.totalSpawns} spawns${C2.reset} | ${C2.cyan}${caughtCount} species caught${C2.reset}`);
+  console.log(`  ${C2.bold}Next Spawn:${C2.reset}    ${session.wordsTyped} / ${session.targetWords} words | Auto cooldown: ${cd.spawnReadyInSec > 0 ? `${cd.spawnReadyInSec}s` : `${C2.green}ready${C2.reset}`} | Manual: ${cd.manualSpawnReadyInSec > 0 ? `${cd.manualSpawnReadyInSec}s` : `${C2.green}ready${C2.reset}`}`);
+  console.log(`  ${C2.bold}Catch Throw:${C2.reset}   ${cd.catchReadyInSec > 0 ? `${cd.catchReadyInSec}s cooldown` : `${C2.green}ready${C2.reset}`}`);
+  if (active) {
+    console.log(`  ${C2.bold}Wild Waiting:${C2.reset}  ${C2.yellow}#${String(active.species.id).padStart(3, "0")} ${active.species.name} Lv.${active.pokemon.level}${C2.reset} (${active.turnsRemaining}/${active.maxTurns} attempts, flees in ${formatDuration(cd.activeExpiresInSec * 1e3)})`);
+  }
+  if (buddy) {
+    const shiny = buddy.isShiny ? " [SHINY]" : "";
+    console.log(`  ${C2.bold}Companion:${C2.reset}     ${C2.magenta}${buddy.nickname}${shiny}${C2.reset} (Lv. ${buddy.level} | ${buddy.types.join("/")})`);
+    console.log(`  ${C2.bold}Buddy EXP:${C2.reset}     ${buddy.currentXp} / ${buddy.xpToNextLevel} to next level`);
+  }
+  const inv = trainer.inventory || {};
+  console.log(`  ${C2.bold}Balls:${C2.reset}         [PB] ${inv.pokeball || 0} Poke | [GB] ${inv.greatball || 0} Great | [UB] ${inv.ultraball || 0} Ultra | [MB] ${inv.masterball || 0} Master`);
+  console.log(`  ${C2.bold}Berries:${C2.reset}       [RZ] ${inv.razzberry || 0} Razz | [GR] ${inv.goldenrazz || 0} Golden Razz`);
+  console.log(`  ${C2.bold}Party / Box:${C2.reset}   ${trainer.party.length} / 6 party (${trainer.box?.length || 0} in PC storage)
 `);
-  entries.forEach((e) => {
-    const status = e.caught ? `${C3.green}${e.shinyCaught ? "[Caught Shiny]" : "[Caught]"}${C3.reset}` : `${C3.yellow}[Seen]${C3.reset}`;
-    console.log(`  #${String(e.speciesId).padStart(3, "0")} : ${status}`);
-  });
-  console.log("");
 }
-async function showAsciiPreview(rawArgs) {
+function statBar(val, max = 180, width = 18) {
+  const filled = Math.max(1, Math.min(width, Math.round(val / max * width)));
+  return "#".repeat(filled) + ".".repeat(width - filled);
+}
+function formatTypeBadges(types) {
+  const colorMode = detectColorMode();
+  return types.map((t) => {
+    if (colorMode === "none") return t;
+    if (colorMode === "256") return `${C2.cyan}${C2.bold}${t}${C2.reset}`;
+    return `${rgbFg(TYPE_RGB[t] || [220, 220, 220])}${C2.bold}${t}${C2.reset}`;
+  }).join(`${C2.dim}/${C2.reset}`);
+}
+async function runDexCommand(rawArgs, banner = "") {
+  const arg = (rawArgs.join(" ").trim() || "all").toLowerCase();
+  const isFilter = arg === "all" || arg === "caught" || arg === "seen" || arg === "missing";
+  if (!isFilter) {
+    await runSearchCommand(rawArgs);
+    return;
+  }
+  if (banner) console.log(banner);
+  const sm = new SaveManager();
+  const trainer = sm.loadTrainer();
+  const dex = trainer.pokedex || {};
+  const entries = Object.values(dex);
+  const caughtEntries = entries.filter((e) => e.caught);
+  const shinyEntries = entries.filter((e) => e.shinyCaught);
+  const localIds = new Set(POKEMON_DATABASE.map((p) => p.id));
+  const extraIds = entries.map((e) => e.speciesId).filter((id) => !localIds.has(id));
+  const catalog = [
+    ...POKEMON_DATABASE.map((p) => ({ id: p.id, name: p.name, types: p.types, rarity: p.rarity })),
+    ...extraIds.map((id) => ({ id, name: `Pokemon #${id}`, types: [], rarity: "UNKNOWN" }))
+  ].sort((a, b) => a.id - b.id);
+  const totalCatalog = catalog.length;
+  const pct = totalCatalog > 0 ? Math.round(caughtEntries.length / totalCatalog * 100) : 0;
+  const barLen = 24;
+  const barFill = Math.round(caughtEntries.length / Math.max(1, totalCatalog) * barLen);
+  const progressBar = "#".repeat(barFill) + ".".repeat(barLen - barFill);
+  console.log(`${C2.bold}${C2.cyan}\u2554\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2557${C2.reset}`);
+  console.log(`${C2.bold}${C2.cyan}\u2551                  POKEDEX ARCHIVE                              \u2551${C2.reset}`);
+  console.log(`${C2.bold}${C2.cyan}\u255A\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u255D${C2.reset}`);
+  console.log(`  ${C2.bold}Progress:${C2.reset} [${C2.green}${progressBar}${C2.reset}] ${pct}%  (${C2.green}${caughtEntries.length} Caught${C2.reset} / ${C2.yellow}${entries.length} Seen${C2.reset} / ${totalCatalog} Core)`);
+  console.log(`  ${C2.bold}Shinies:${C2.reset}  ${C2.yellow}${shinyEntries.length}${C2.reset}  |  ${C2.bold}Filter:${C2.reset} ${arg}
+`);
+  const rows = catalog.filter((sp) => {
+    const e = dex[sp.id];
+    if (arg === "caught") return Boolean(e?.caught);
+    if (arg === "seen") return Boolean(e?.seen && !e?.caught);
+    if (arg === "missing") return !e?.caught;
+    return true;
+  });
+  if (rows.length === 0) {
+    console.log(`  ${C2.dim}No Pokemon match filter "${arg}".${C2.reset}
+`);
+    return;
+  }
+  for (const sp of rows) {
+    const e = dex[sp.id];
+    const idStr = `#${String(sp.id).padStart(3, "0")}`;
+    const nameStr = sp.name.padEnd(13, " ");
+    const typeStr = (sp.types.length > 0 ? sp.types.join("/") : "-").padEnd(14, " ");
+    const rarStr = sp.rarity.padEnd(9, " ");
+    let status;
+    if (e?.caught) {
+      const shiny = e.shinyCaught ? " [SHINY]" : "";
+      status = `${C2.green}[Caught x${e.caughtCount}${shiny}]${C2.reset}`;
+    } else if (e?.seen) {
+      status = `${C2.yellow}[Seen]${C2.reset}`;
+    } else {
+      status = `${C2.dim}[---]${C2.reset}`;
+    }
+    console.log(`  ${C2.dim}${idStr}${C2.reset}  ${C2.bold}${nameStr}${C2.reset}  ${C2.dim}${typeStr}${C2.reset}  ${C2.dim}${rarStr}${C2.reset}  ${status}`);
+  }
+  console.log(`
+  ${C2.dim}Tip: pokecode dex caught | seen | missing | <name>  |  pokecode search <name>${C2.reset}
+`);
+}
+async function runSearchCommand(rawArgs) {
+  const isShiny = rawArgs.includes("--shiny") || rawArgs.includes("-s");
+  const isMono = rawArgs.includes("--mono");
+  const styleArg = rawArgs.find((a) => a.startsWith("--style="));
+  const widthArg = rawArgs.find((a) => a.startsWith("--width="));
+  const noBg = rawArgs.includes("--no-bg");
+  const noGlow = rawArgs.includes("--no-glow");
+  const noEdges = rawArgs.includes("--no-edges");
+  const queryParts = rawArgs.filter((a) => !a.startsWith("-"));
+  const query = queryParts.join("-").trim();
+  if (!query) {
+    console.error(`${C2.red}Usage: pokecode search <pokemon-name-or-id> [--shiny] [--style=depth|color|mono] [--width=N]${C2.reset}`);
+    process.exitCode = 1;
+    return;
+  }
+  let style = "depth";
+  if (isMono) style = isShiny ? "shiny" : "mono";
+  else if (styleArg) {
+    const val = styleArg.split("=")[1];
+    if (val === "depth" || val === "color" || val === "mono" || val === "shiny") style = val;
+  }
+  const termCols = process.stdout.columns || 84;
+  const width = widthArg ? Math.max(20, parseInt(widthArg.split("=")[1], 10) || 56) : Math.min(60, Math.max(34, termCols - 10));
+  try {
+    const info = await fetchPokemonInfo(query);
+    const sm = new SaveManager();
+    const trainer = sm.loadTrainer();
+    const dexEntry = trainer.pokedex?.[info.id];
+    let dexStatus = `${C2.dim}Not encountered yet${C2.reset}`;
+    if (dexEntry?.caught) {
+      dexStatus = `${C2.green}Caught x${dexEntry.caughtCount}${dexEntry.shinyCaught ? " [SHINY]" : ""}${C2.reset}`;
+    } else if (dexEntry?.seen) {
+      dexStatus = `${C2.yellow}Seen (not caught yet)${C2.reset}`;
+    }
+    const shinyTag = isShiny ? ` ${C2.yellow}${C2.bold}[SHINY]${C2.reset}` : "";
+    console.log("");
+    console.log(`  ${C2.bold}${C2.white}#${String(info.id).padStart(3, "0")} ${info.name}${C2.reset}${shinyTag}  ${C2.dim}|${C2.reset}  ${formatTypeBadges(info.types)}  ${C2.dim}|${C2.reset}  ${info.rarity}`);
+    try {
+      const lines = await getPokemonAsciiAsync(info.id, {
+        width,
+        maxHeight: 24,
+        isShiny,
+        style,
+        fillBackground: !noBg,
+        auraGlow: !noGlow,
+        edgeChars: !noEdges,
+        paddingX: noBg ? 0 : 2,
+        paddingY: noBg ? 0 : 1
+      });
+      console.log("");
+      for (const line of lines) {
+        console.log(`  ${line}`);
+      }
+    } catch (_) {
+      console.log(`
+  ${C2.dim}(ASCII preview unavailable offline for this species)${C2.reset}`);
+    }
+    console.log("");
+    console.log(`  ${C2.bold}Trainer Dex:${C2.reset}  ${dexStatus}`);
+    if (info.heightM !== null && info.weightKg !== null) {
+      console.log(`  ${C2.bold}Dimensions:${C2.reset}   ${info.heightM.toFixed(1)} m  |  ${info.weightKg.toFixed(1)} kg`);
+    }
+    if (info.abilities.length > 0) {
+      console.log(`  ${C2.bold}Abilities:${C2.reset}    ${info.abilities.join(", ")}`);
+    }
+    console.log(`  ${C2.bold}Base Stats:${C2.reset}`);
+    console.log(`    HP      ${String(info.stats.hp).padStart(3)}  ${C2.green}${statBar(info.stats.hp)}${C2.reset}`);
+    console.log(`    Attack  ${String(info.stats.attack).padStart(3)}  ${C2.red}${statBar(info.stats.attack)}${C2.reset}`);
+    console.log(`    Defense ${String(info.stats.defense).padStart(3)}  ${C2.yellow}${statBar(info.stats.defense)}${C2.reset}`);
+    if (info.stats.spAttack !== null) {
+      console.log(`    Sp.Atk  ${String(info.stats.spAttack).padStart(3)}  ${C2.magenta}${statBar(info.stats.spAttack)}${C2.reset}`);
+    }
+    if (info.stats.spDefense !== null) {
+      console.log(`    Sp.Def  ${String(info.stats.spDefense).padStart(3)}  ${C2.cyan}${statBar(info.stats.spDefense)}${C2.reset}`);
+    }
+    console.log(`    Speed   ${String(info.stats.speed).padStart(3)}  ${C2.blue}${statBar(info.stats.speed)}${C2.reset}`);
+    if (info.description) {
+      console.log(`
+  ${C2.dim}"${info.description}"${C2.reset}`);
+    }
+    if (info.source === "local") {
+      console.log(`  ${C2.dim}(Loaded from local catalog)${C2.reset}`);
+    }
+    console.log("");
+  } catch (err) {
+    console.error(`${C2.red}Could not find Pokemon "${query}": ${err?.message || err}${C2.reset}`);
+    process.exitCode = 1;
+  }
+}
+async function runAsciiPreview(rawArgs) {
   const isShiny = rawArgs.includes("--shiny") || rawArgs.includes("-s");
   const isMono = rawArgs.includes("--mono");
   const styleArg = rawArgs.find((a) => a.startsWith("--style="));
@@ -2789,19 +3332,157 @@ async function showAsciiPreview(rawArgs) {
       paddingX: noBg ? 0 : 3,
       paddingY: noBg ? 0 : 1
     });
-    const shinyTag = isShiny ? ` ${C3.yellow}${C3.bold}[SHINY]${C3.reset}` : "";
+    const shinyTag = isShiny ? ` ${C2.yellow}${C2.bold}[SHINY]${C2.reset}` : "";
     console.log(`
-  ${C3.bold}#${String(species.id).padStart(3, "0")} ${species.name}${C3.reset}${shinyTag}
+  ${C2.bold}#${String(species.id).padStart(3, "0")} ${species.name}${C2.reset}${shinyTag}
 `);
     for (const line of lines) {
       console.log(`  ${line}`);
     }
     console.log("");
   } catch (err) {
-    console.error(`${C3.red}Failed to render ASCII for "${query}": ${err?.message || err}${C3.reset}`);
+    console.error(`${C2.red}Failed to render ASCII for "${query}": ${err?.message || err}${C2.reset}`);
     process.exitCode = 1;
   }
 }
+async function runCatchCommand(tracker, ballArg) {
+  const res = await tracker.catchActive(ballArg);
+  if (!res.ok) {
+    console.log(`${C2.yellow}${res.message}${C2.reset}
+`);
+    return;
+  }
+  if (res.caught) {
+    console.log(`${C2.green}${C2.bold}${res.message}${C2.reset}
+`);
+  } else if (res.fled) {
+    console.log(`${C2.red}${res.message}${C2.reset}
+`);
+  } else {
+    console.log(`${C2.yellow}${res.message}${C2.reset}
+`);
+  }
+}
+function runBerryCommand(tracker, berryArg) {
+  const res = tracker.useBerry(berryArg);
+  if (!res.ok) {
+    console.log(`${C2.yellow}${res.message}${C2.reset}
+`);
+    return;
+  }
+  console.log(`${C2.cyan}${res.message}${C2.reset}
+`);
+}
+function runFleeCommand(tracker) {
+  const res = tracker.fleeEncounter();
+  console.log(`${C2.dim}${res.message}${C2.reset}
+`);
+}
+
+// src/terminal/interactive-watcher.ts
+function startInteractiveWatcher() {
+  const tracker = new WordTracker();
+  tracker.setEnabled(true);
+  console.log(`
+${C2.bold}${C2.cyan}\u2554\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2557${C2.reset}`);
+  console.log(`${C2.bold}${C2.cyan}\u2551   VS POKECODE - Interactive Terminal Typing Mode              \u2551${C2.reset}`);
+  console.log(`${C2.bold}${C2.cyan}\u255A\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u255D${C2.reset}`);
+  console.log(`${C2.dim}Type any text or code below. Wild Pokemon appear every 8 words (with cooldowns).${C2.reset}`);
+  console.log(`${C2.dim}Commands: catch [pb|gb|ub|mb], berry [rz|gr], flee, spawn, dex, search <name>, stats, help, exit${C2.reset}
+`);
+  const rl = readline.createInterface({
+    input: process.stdin,
+    output: process.stdout,
+    prompt: `${C2.green}pokecode > ${C2.reset}`
+  });
+  let queue = Promise.resolve();
+  let closing = false;
+  let exitRequested = false;
+  rl.prompt();
+  rl.on("line", (line) => {
+    if (exitRequested) return;
+    const trimmed = line.trim();
+    const lower = trimmed.toLowerCase();
+    if (lower === "exit" || lower === "quit") {
+      exitRequested = true;
+      closing = true;
+      rl.close();
+      return;
+    }
+    queue = queue.then(async () => {
+      if (trimmed.length > 0) {
+        const parts = trimmed.split(/\s+/);
+        const head = parts[0].toLowerCase();
+        const rest = parts.slice(1);
+        if (head === "catch" || head === "throw" || head === "ball") {
+          await runCatchCommand(tracker, rest[0]);
+        } else if (head === "berry" || head === "feed") {
+          runBerryCommand(tracker, rest[0]);
+        } else if (head === "flee" || head === "run") {
+          runFleeCommand(tracker);
+        } else if (head === "spawn") {
+          await tracker.triggerTerminalSpawn(true);
+        } else if (head === "dex" || head === "pokedex") {
+          await runDexCommand(rest);
+        } else if (head === "search" || head === "find" || head === "lookup") {
+          await runSearchCommand(rest);
+        } else if (head === "stats") {
+          printStats();
+        } else if (head === "help" || head === "?") {
+          printHelp();
+        } else {
+          const words = parts.filter((w) => w.length > 0);
+          const session = tracker.getSession();
+          const currentWords = session.wordsTyped;
+          const target = session.targetWords || 8;
+          const cd = tracker.getCooldownStatus();
+          const active = tracker.getActiveEncounter();
+          let suffix = "";
+          if (active) {
+            suffix = ` (Wild ${active.species.name} waiting \u2014 type 'catch', 'berry', or 'flee')`;
+          } else if (currentWords + words.length >= target && cd.spawnReadyInSec > 0) {
+            suffix = ` (Spawn cooldown: ${cd.spawnReadyInSec}s)`;
+          }
+          console.log(`${C2.dim}Typed ${words.length} words. Progress: [${(currentWords + words.length) % target}/${target} words]${suffix}${C2.reset}`);
+          await tracker.processInput(line);
+        }
+      }
+      if (!closing) {
+        rl.prompt();
+      }
+    }).catch((err) => {
+      console.error(`${C2.red}Error processing input: ${err?.message || err}${C2.reset}`);
+      if (!closing) {
+        rl.prompt();
+      }
+    });
+  });
+  rl.on("close", () => {
+    closing = true;
+    queue.finally(() => {
+      console.log(`
+${C2.yellow}Trainer session paused! Your progress is saved.${C2.reset}
+`);
+      process.exit(0);
+    });
+  });
+}
+
+// src/terminal/cli.ts
+var import_child_process2 = require("child_process");
+var path5 = __toESM(require("path"));
+var http2 = __toESM(require("http"));
+var fs5 = __toESM(require("fs"));
+var os5 = __toESM(require("os"));
+var BANNER = `
+${C2.red}${C2.bold}\u2588\u2588\u2557   \u2588\u2588\u2557\u2588\u2588\u2588\u2588\u2588\u2588\u2588\u2557    ${C2.yellow}\u2588\u2588\u2588\u2588\u2588\u2588\u2557  \u2588\u2588\u2588\u2588\u2588\u2588\u2557 \u2588\u2588\u2557  \u2588\u2588\u2557\u2588\u2588\u2588\u2588\u2588\u2588\u2588\u2557 \u2588\u2588\u2588\u2588\u2588\u2588\u2557 \u2588\u2588\u2588\u2588\u2588\u2588\u2557 \u2588\u2588\u2588\u2588\u2588\u2588\u2557\u2588\u2588\u2588\u2588\u2588\u2588\u2588\u2557
+${C2.red}${C2.bold}\u2588\u2588\u2551   \u2588\u2588\u2551\u2588\u2588\u2554\u2550\u2550\u2550\u2550\u255D    ${C2.yellow}\u2588\u2588\u2554\u2550\u2550\u2588\u2588\u2557\u2588\u2588\u2554\u2550\u2550\u2550\u2588\u2588\u2557\u2588\u2588\u2551 \u2588\u2588\u2554\u255D\u2588\u2588\u2554\u2550\u2550\u2550\u2550\u255D\u2588\u2588\u2554\u2550\u2550\u2550\u2550\u255D\u2588\u2588\u2554\u2550\u2550\u2550\u2588\u2588\u2557\u2588\u2588\u2554\u2550\u2550\u2588\u2588\u2557\u2588\u2588\u2554\u2550\u2550\u2550\u2550\u255D
+${C2.white}${C2.bold}\u2588\u2588\u2551   \u2588\u2588\u2551\u2588\u2588\u2588\u2588\u2588\u2588\u2588\u2557    ${C2.yellow}\u2588\u2588\u2588\u2588\u2588\u2588\u2554\u255D\u2588\u2588\u2551   \u2588\u2588\u2551\u2588\u2588\u2588\u2588\u2588\u2554\u255D \u2588\u2588\u2588\u2588\u2588\u2557  \u2588\u2588\u2551     \u2588\u2588\u2551   \u2588\u2588\u2551\u2588\u2588\u2551  \u2588\u2588\u2551\u2588\u2588\u2588\u2588\u2588\u2557  
+${C2.white}${C2.bold}\u255A\u2588\u2588\u2557 \u2588\u2588\u2554\u255D\u255A\u2550\u2550\u2550\u2550\u2588\u2588\u2551    ${C2.yellow}\u2588\u2588\u2554\u2550\u2550\u2550\u255D \u2588\u2588\u2551   \u2588\u2588\u2551\u2588\u2588\u2554\u2550\u2588\u2588\u2557 \u2588\u2588\u2554\u2550\u2550\u255D  \u2588\u2588\u2551     \u2588\u2588\u2551   \u2588\u2588\u2551\u2588\u2588\u2551  \u2588\u2588\u2551\u2588\u2588\u2554\u2550\u2550\u255D  
+${C2.cyan}${C2.bold} \u255A\u2588\u2588\u2588\u2588\u2554\u255D \u2588\u2588\u2588\u2588\u2588\u2588\u2588\u2551    ${C2.yellow}\u2588\u2588\u2551     \u255A\u2588\u2588\u2588\u2588\u2588\u2588\u2554\u255D\u2588\u2588\u2551  \u2588\u2588\u2557\u2588\u2588\u2588\u2588\u2588\u2588\u2588\u2557\u255A\u2588\u2588\u2588\u2588\u2588\u2588\u2557\u255A\u2588\u2588\u2588\u2588\u2588\u2588\u2554\u255D\u2588\u2588\u2588\u2588\u2588\u2588\u2554\u255D\u2588\u2588\u2588\u2588\u2588\u2588\u2588\u2557
+${C2.cyan}${C2.bold}  \u255A\u2550\u2550\u2550\u255D  \u255A\u2550\u2550\u2550\u2550\u2550\u2550\u255D    ${C2.yellow}\u255A\u2550\u255D      \u255A\u2550\u2550\u2550\u2550\u2550\u255D \u255A\u2550\u255D  \u255A\u2550\u255D\u255A\u2550\u2550\u2550\u2550\u2550\u2550\u255D \u255A\u2550\u2550\u2550\u2550\u2550\u255D \u255A\u2550\u2550\u2550\u2550\u2550\u255D \u255A\u2550\u2550\u2550\u2550\u2550\u255D \u255A\u2550\u2550\u2550\u2550\u2550\u2550\u255D${C2.reset}
+                                                                  ${C2.dim}v0.3.0${C2.reset}
+`;
 function startWebPreview() {
   const port = Number(process.env.PORT) || 3e3;
   const root = path5.join(__dirname, "..");
@@ -2828,17 +3509,17 @@ function startWebPreview() {
     fs5.createReadStream(filePath).pipe(res);
   });
   server.on("error", (err) => {
-    console.error(`${C3.red}Failed to start preview server on port ${port}: ${err?.message || err}${C3.reset}`);
+    console.error(`${C2.red}Failed to start preview server on port ${port}: ${err?.message || err}${C2.reset}`);
     process.exitCode = 1;
   });
   server.listen(port, () => {
     console.log(`
-${C3.green}${C3.bold}VS POKECODE Browser Preview is LIVE!${C3.reset}`);
-    console.log(`Open ${C3.cyan}http://localhost:${port}${C3.reset} in your browser. Press Ctrl+C to stop.
+${C2.green}${C2.bold}VS POKECODE Browser Preview is LIVE!${C2.reset}`);
+    console.log(`Open ${C2.cyan}http://localhost:${port}${C2.reset} in your browser. Press Ctrl+C to stop.
 `);
   });
 }
-function showDoctor(installer) {
+function showDoctor(installer, tracker) {
   const pokeDir = path5.join(os5.homedir(), ".pokecode");
   const cacheDir = path5.join(pokeDir, "cache", "images");
   const cachedCount = fs5.existsSync(cacheDir) ? fs5.readdirSync(cacheDir).filter((f) => f.endsWith(".png")).length : 0;
@@ -2848,6 +3529,7 @@ function showDoctor(installer) {
   const localBin = path5.join(os5.homedir(), ".local", "bin");
   const localBinOnPath = pathDirs.includes(localBin);
   const nodeMajor = parseInt(process.versions.node.split(".")[0], 10);
+  const active = tracker.getActiveEncounter();
   let dataWritable = false;
   try {
     fs5.mkdirSync(pokeDir, { recursive: true });
@@ -2856,20 +3538,22 @@ function showDoctor(installer) {
   } catch (_) {
   }
   console.log(`
-${C3.bold}${C3.cyan}VS POKECODE DOCTOR${C3.reset}`);
+${C2.bold}${C2.cyan}VS POKECODE DOCTOR${C2.reset}`);
   console.log(`  Platform:        ${process.platform} (${process.arch})`);
-  console.log(`  Node.js:         v${process.versions.node} ${nodeMajor >= 18 ? `${C3.green}[OK]${C3.reset}` : `${C3.red}[Need >=18]${C3.reset}`}`);
+  console.log(`  Node.js:         v${process.versions.node} ${nodeMajor >= 18 ? `${C2.green}[OK]${C2.reset}` : `${C2.red}[Need >=18]${C2.reset}`}`);
   console.log(`  Color Mode:      ${colorMode} (TERM=${process.env.TERM || "unset"}, COLORTERM=${process.env.COLORTERM || "unset"})`);
-  console.log(`  Data Directory:  ${pokeDir} ${dataWritable ? `${C3.green}[Writable]${C3.reset}` : `${C3.red}[Not writable]${C3.reset}`}`);
+  console.log(`  Data Directory:  ${pokeDir} ${dataWritable ? `${C2.green}[Writable]${C2.reset}` : `${C2.red}[Not writable]${C2.reset}`}`);
   console.log(`  Image Cache:     ${cachedCount} PNG(s) cached in ${cacheDir}`);
-  console.log(`  Shell Hooks:     bash=${hooks.bash ? `${C3.green}on${C3.reset}` : `${C3.dim}off${C3.reset}`}  zsh=${hooks.zsh ? `${C3.green}on${C3.reset}` : `${C3.dim}off${C3.reset}`}  fish=${hooks.fish ? `${C3.green}on${C3.reset}` : `${C3.dim}off${C3.reset}`}`);
-  console.log(`  ~/.local/bin:    ${localBinOnPath ? `${C3.green}[In PATH]${C3.reset}` : `${C3.yellow}[Not in PATH]${C3.reset}`}`);
+  console.log(`  Shell Hooks:     bash=${hooks.bash ? `${C2.green}on${C2.reset}` : `${C2.dim}off${C2.reset}`}  zsh=${hooks.zsh ? `${C2.green}on${C2.reset}` : `${C2.dim}off${C2.reset}`}  fish=${hooks.fish ? `${C2.green}on${C2.reset}` : `${C2.dim}off${C2.reset}`}`);
+  console.log(`  ~/.local/bin:    ${localBinOnPath ? `${C2.green}[In PATH]${C2.reset}` : `${C2.yellow}[Not in PATH]${C2.reset}`}`);
+  console.log(`  Cooldowns:       auto=${SPAWN_COOLDOWN_MS / 1e3}s  manual=${MANUAL_SPAWN_COOLDOWN_MS / 1e3}s  catch=${CATCH_COOLDOWN_MS / 1e3}s`);
+  console.log(`  Active Wild:     ${active ? `${active.species.name} Lv.${active.pokemon.level} (${active.turnsRemaining}/${active.maxTurns} left, flees in ${formatDuration(active.expiresAt - Date.now())})` : "none"}`);
   console.log(`  Offline Mode:    ${process.env.POKECODE_OFFLINE === "1" ? "enabled" : "disabled"}
 `);
 }
 async function main() {
   const args = process.argv.slice(2);
-  const command = args[0] || "watch";
+  const command = (args[0] || "watch").toLowerCase();
   const installer = new PluginInstaller();
   const tracker = new WordTracker();
   switch (command) {
@@ -2881,19 +3565,20 @@ async function main() {
       const target = rawTarget === "bash" || rawTarget === "zsh" || rawTarget === "fish" ? rawTarget : "auto";
       const res = installer.installAll(target);
       tracker.setEnabled(true);
-      console.log(`${C3.green}${C3.bold}VS POKECODE Terminal Plugin Enabled!${C3.reset}`);
+      console.log(`${C2.green}${C2.bold}VS POKECODE Terminal Plugin Enabled!${C2.reset}`);
       if (res.installed.length > 0) {
-        console.log(`Installed shell hooks for: ${C3.cyan}${res.installed.join(", ")}${C3.reset}`);
-        console.log(`A wild Pokemon will now spawn directly in your terminal every 8 words typed!`);
+        console.log(`Installed shell hooks for: ${C2.cyan}${res.installed.join(", ")}${C2.reset}`);
+        console.log(`A wild Pokemon will now spawn every 8 words typed (${SPAWN_COOLDOWN_MS / 1e3}s cooldown).`);
+        console.log(`Catch spawns with: ${C2.green}pokecode catch${C2.reset} | ${C2.cyan}pokecode berry${C2.reset} | ${C2.dim}pokecode flee${C2.reset}`);
         const hints = [];
         if (res.installed.includes("bash")) hints.push("source ~/.bashrc");
         if (res.installed.includes("zsh")) hints.push("source ~/.zshrc");
         if (res.installed.includes("fish")) hints.push("exec fish");
-        console.log(`${C3.dim}Tip: Run ${hints.join(" or ")} (or open a new terminal window) to activate.${C3.reset}
+        console.log(`${C2.dim}Tip: Run ${hints.join(" or ")} (or open a new terminal window) to activate.${C2.reset}
 `);
       } else {
-        console.log(`${C3.yellow}No supported shell config detected (bash/zsh/fish).${C3.reset}`);
-        console.log(`${C3.dim}Tip: Pass --shell=bash, --shell=zsh, or --shell=fish explicitly.${C3.reset}
+        console.log(`${C2.yellow}No supported shell config detected (bash/zsh/fish).${C2.reset}`);
+        console.log(`${C2.dim}Tip: Pass --shell=bash, --shell=zsh, or --shell=fish explicitly.${C2.reset}
 `);
       }
       break;
@@ -2903,7 +3588,7 @@ async function main() {
     case "uninstall":
       installer.uninstallFromBashrc();
       tracker.setEnabled(false);
-      console.log(`${C3.yellow}VS POKECODE Terminal Plugin Disabled (bash, zsh, fish).${C3.reset}
+      console.log(`${C2.yellow}VS POKECODE Terminal Plugin Disabled (bash, zsh, fish).${C2.reset}
 `);
       break;
     case "hook": {
@@ -2912,15 +3597,41 @@ async function main() {
       break;
     }
     case "spawn":
-      await tracker.triggerTerminalSpawn();
+      await tracker.triggerTerminalSpawn(true);
+      break;
+    case "catch":
+    case "throw":
+    case "ball":
+      await runCatchCommand(tracker, args[1]);
+      break;
+    case "berry":
+    case "feed":
+      runBerryCommand(tracker, args[1]);
+      break;
+    case "flee":
+    case "run":
+      runFleeCommand(tracker);
       break;
     case "ascii":
     case "art":
-      await showAsciiPreview(args.slice(1));
+      await runAsciiPreview(args.slice(1));
+      break;
+    case "search":
+    case "find":
+    case "info":
+    case "lookup":
+      await runSearchCommand(args.slice(1));
+      break;
+    case "dex":
+    case "pokedex":
+      await runDexCommand(args.slice(1), BANNER);
+      break;
+    case "stats":
+      printStats(BANNER);
       break;
     case "doctor":
     case "status":
-      showDoctor(installer);
+      showDoctor(installer, tracker);
       break;
     case "web":
     case "preview":
@@ -2930,21 +3641,14 @@ async function main() {
     case "live":
       startInteractiveWatcher();
       break;
-    case "stats":
-      showStats();
-      break;
-    case "dex":
-    case "pokedex":
-      showDex();
-      break;
     case "code":
     case "vs": {
       const dir = args[1] || ".";
-      console.log(`${C3.green}Opening VS Code with VS POKECODE in ${dir}...${C3.reset}`);
+      console.log(`${C2.green}Opening VS Code with VS POKECODE in ${dir}...${C2.reset}`);
       const child = (0, import_child_process2.spawn)("code", [dir], { stdio: "inherit", detached: true });
       child.on("error", () => {
-        console.error(`${C3.red}Could not launch VS Code ("code" command not found in PATH).${C3.reset}`);
-        console.error(`${C3.dim}Install VS Code or enable "Shell Command: Install 'code' command in PATH".${C3.reset}`);
+        console.error(`${C2.red}Could not launch VS Code ("code" command not found in PATH).${C2.reset}`);
+        console.error(`${C2.dim}Install VS Code or enable "Shell Command: Install 'code' command in PATH".${C2.reset}`);
         process.exitCode = 1;
       });
       child.unref();
@@ -2953,7 +3657,7 @@ async function main() {
     case "help":
     case "--help":
     case "-h":
-      showHelp();
+      printHelp(BANNER);
       break;
     default:
       if (args.length > 0) {

@@ -5,10 +5,12 @@ import { execFile } from 'child_process';
 import { SaveManager } from '../storage/save-manager';
 import { SpawnEngine } from '../core/spawn-engine';
 import { EvolutionEngine } from '../core/evolution-engine';
+import { ITEMS_DATABASE } from '../data/items';
+import { PokemonInstance, PokemonSpecies } from '../types';
 import { getAsciiSpriteAsync } from './sprites';
 import { detectColorMode, visibleLength } from './ascii-renderer';
 
-const TYPE_RGB: Record<string, [number, number, number]> = {
+export const TYPE_RGB: Record<string, [number, number, number]> = {
   Normal: [190, 188, 168],
   Fire: [248, 128, 62],
   Water: [82, 168, 250],
@@ -29,7 +31,7 @@ const TYPE_RGB: Record<string, [number, number, number]> = {
   Dark: [148, 126, 168]
 };
 
-function rgbFg(rgb: [number, number, number]): string {
+export function rgbFg(rgb: [number, number, number]): string {
   return `\x1b[38;2;${rgb[0]};${rgb[1]};${rgb[2]}m`;
 }
 
@@ -46,18 +48,132 @@ const C = {
   white: '\x1b[37m'
 };
 
+function parseCooldownSec(envVal: string | undefined, fallback: number): number {
+  if (envVal === undefined || envVal.trim() === '') return fallback;
+  const n = Number(envVal);
+  return Number.isFinite(n) && n >= 0 ? n : fallback;
+}
+
+export const SPAWN_COOLDOWN_MS = parseCooldownSec(process.env.POKECODE_SPAWN_COOLDOWN_SEC, 30) * 1000;
+export const MANUAL_SPAWN_COOLDOWN_MS = parseCooldownSec(process.env.POKECODE_MANUAL_COOLDOWN_SEC, 10) * 1000;
+export const CATCH_COOLDOWN_MS = parseCooldownSec(process.env.POKECODE_CATCH_COOLDOWN_SEC, 3) * 1000;
+export const ENCOUNTER_TTL_MS = 120_000; // Wild Pokemon flees after 2 minutes
+const DROP_INTERVAL_WORDS = 16;
+
+// Rarity-specific flee chance per failed throw & catch difficulty scaling
+const TERMINAL_CATCH_SCALE = 0.72;
+const FLEE_CHANCE_BY_RARITY: Record<string, number> = {
+  COMMON: 0.12,
+  UNCOMMON: 0.22,
+  RARE: 0.32,
+  EPIC: 0.42,
+  LEGENDARY: 0.50,
+  MYTHICAL: 0.55
+};
+const MAX_TURNS_BY_RARITY: Record<string, number> = {
+  COMMON: 5,
+  UNCOMMON: 4,
+  RARE: 4,
+  EPIC: 3,
+  LEGENDARY: 3,
+  MYTHICAL: 3
+};
+
+const BALL_ALIASES: Record<string, string> = {
+  pb: 'pokeball',
+  poke: 'pokeball',
+  pokeball: 'pokeball',
+  gb: 'greatball',
+  great: 'greatball',
+  greatball: 'greatball',
+  ub: 'ultraball',
+  ultra: 'ultraball',
+  ultraball: 'ultraball',
+  mb: 'masterball',
+  master: 'masterball',
+  masterball: 'masterball'
+};
+
+const BERRY_ALIASES: Record<string, string> = {
+  rz: 'razzberry',
+  razz: 'razzberry',
+  razzberry: 'razzberry',
+  gr: 'goldenrazz',
+  golden: 'goldenrazz',
+  goldenrazz: 'goldenrazz'
+};
+
 export interface TerminalSession {
   wordsTyped: number;
   targetWords: number; // Default 8
   totalWords: number;
   totalSpawns: number;
+  totalCaught?: number;
+  dropWordsProgress?: number;
   lastCommand?: string;
   lastSpawnAt?: number;
+  lastManualSpawnAt?: number;
+  lastThrowAt?: number;
   enabled: boolean;
 }
 
+export interface ActiveTerminalEncounter {
+  encounterId: string;
+  pokemon: PokemonInstance;
+  species: PokemonSpecies;
+  turnsRemaining: number;
+  maxTurns: number;
+  berryMultiplier: number;
+  berryName?: string;
+  spawnedAt: number;
+  expiresAt: number;
+  lastThrowAt?: number;
+}
+
+export interface CooldownStatus {
+  spawnReadyInSec: number;
+  manualSpawnReadyInSec: number;
+  catchReadyInSec: number;
+  activeExpiresInSec: number;
+}
+
+export interface CatchActionResult {
+  ok: boolean;
+  caught: boolean;
+  fled: boolean;
+  cooldownSec?: number;
+  catchRatePct?: number;
+  ballUsed?: string;
+  message: string;
+}
+
+export interface BerryActionResult {
+  ok: boolean;
+  berryUsed?: string;
+  catchRatePct?: number;
+  message: string;
+}
+
+export function computeTerminalCatchRate(
+  species: PokemonSpecies,
+  ballMultiplier: number,
+  berryMultiplier: number
+): number {
+  if (ballMultiplier >= 999) return 100;
+  return Math.max(2, Math.min(96, Math.round(species.baseCatchRate * TERMINAL_CATCH_SCALE * ballMultiplier * berryMultiplier)));
+}
+
+export function formatDuration(ms: number): string {
+  const totalSec = Math.max(0, Math.ceil(ms / 1000));
+  const m = Math.floor(totalSec / 60);
+  const s = totalSec % 60;
+  return m > 0 ? `${m}m ${s}s` : `${s}s`;
+}
+
 export class WordTracker {
+  private pokeDir: string;
   private sessionFile: string;
+  private activeFile: string;
   private spawnLockFile: string;
   private session: TerminalSession;
   private saveManager: SaveManager;
@@ -66,16 +182,29 @@ export class WordTracker {
   private activeSpawn = false;
 
   constructor() {
-    const pokeDir = path.join(os.homedir(), '.pokecode');
-    if (!fs.existsSync(pokeDir)) {
-      fs.mkdirSync(pokeDir, { recursive: true });
+    this.pokeDir = path.join(os.homedir(), '.pokecode');
+    if (!fs.existsSync(this.pokeDir)) {
+      fs.mkdirSync(this.pokeDir, { recursive: true });
     }
-    this.sessionFile = path.join(pokeDir, 'terminal_session.json');
-    this.spawnLockFile = path.join(pokeDir, 'spawn.lock');
+    this.sessionFile = path.join(this.pokeDir, 'terminal_session.json');
+    this.activeFile = path.join(this.pokeDir, 'active_encounter.json');
+    this.spawnLockFile = path.join(this.pokeDir, 'spawn.lock');
     this.saveManager = new SaveManager();
     this.spawnEngine = new SpawnEngine();
     this.evolutionEngine = new EvolutionEngine();
     this.session = this.loadSession();
+  }
+
+  private atomicWriteJson(target: string, data: unknown): void {
+    try {
+      const tmp = `${target}.${process.pid}.${Date.now()}.tmp`;
+      fs.writeFileSync(tmp, JSON.stringify(data, null, 2), 'utf-8');
+      fs.renameSync(tmp, target);
+    } catch (_) {
+      try {
+        fs.writeFileSync(target, JSON.stringify(data, null, 2), 'utf-8');
+      } catch (__) {}
+    }
   }
 
   private acquireSpawnLock(staleMs = 10000): boolean {
@@ -118,20 +247,60 @@ export class WordTracker {
       targetWords: 8,
       totalWords: 0,
       totalSpawns: 0,
+      totalCaught: 0,
+      dropWordsProgress: 0,
       enabled: true
     };
   }
 
   private saveSession(): void {
+    this.atomicWriteJson(this.sessionFile, this.session);
+  }
+
+  public getActiveEncounter(): ActiveTerminalEncounter | null {
+    if (!fs.existsSync(this.activeFile)) return null;
     try {
-      const tmp = `${this.sessionFile}.${process.pid}.${Date.now()}.tmp`;
-      fs.writeFileSync(tmp, JSON.stringify(this.session, null, 2), 'utf-8');
-      fs.renameSync(tmp, this.sessionFile);
+      const raw = fs.readFileSync(this.activeFile, 'utf-8');
+      const enc: ActiveTerminalEncounter = JSON.parse(raw);
+      if (!enc || !enc.species || Date.now() >= enc.expiresAt) {
+        this.clearActiveEncounter();
+        return null;
+      }
+      return enc;
     } catch (_) {
-      try {
-        fs.writeFileSync(this.sessionFile, JSON.stringify(this.session, null, 2), 'utf-8');
-      } catch (__) {}
+      this.clearActiveEncounter();
+      return null;
     }
+  }
+
+  private saveActiveEncounter(enc: ActiveTerminalEncounter): void {
+    this.atomicWriteJson(this.activeFile, enc);
+  }
+
+  private clearActiveEncounter(): void {
+    try {
+      if (fs.existsSync(this.activeFile)) {
+        fs.unlinkSync(this.activeFile);
+      }
+    } catch (_) {}
+  }
+
+  public getCooldownStatus(): CooldownStatus {
+    const s = this.loadSession();
+    const enc = this.getActiveEncounter();
+    const now = Date.now();
+    const spawnRem = typeof s.lastSpawnAt === 'number' ? Math.max(0, SPAWN_COOLDOWN_MS - (now - s.lastSpawnAt)) : 0;
+    const manualRem = typeof s.lastManualSpawnAt === 'number' ? Math.max(0, MANUAL_SPAWN_COOLDOWN_MS - (now - s.lastManualSpawnAt)) : 0;
+    const lastThrow = enc?.lastThrowAt ?? s.lastThrowAt;
+    const catchRem = typeof lastThrow === 'number' ? Math.max(0, CATCH_COOLDOWN_MS - (now - lastThrow)) : 0;
+    const expiresRem = enc ? Math.max(0, enc.expiresAt - now) : 0;
+
+    return {
+      spawnReadyInSec: Math.ceil(spawnRem / 1000),
+      manualSpawnReadyInSec: Math.ceil(manualRem / 1000),
+      catchReadyInSec: Math.ceil(catchRem / 1000),
+      activeExpiresInSec: Math.ceil(expiresRem / 1000)
+    };
   }
 
   public getSession(): TerminalSession {
@@ -151,21 +320,46 @@ export class WordTracker {
     this.saveSession();
   }
 
+  private maybeAwardItemDrop(wordCount: number): void {
+    const prev = this.session.dropWordsProgress || 0;
+    const total = prev + wordCount;
+    if (total < DROP_INTERVAL_WORDS) {
+      this.session.dropWordsProgress = total;
+      return;
+    }
+
+    this.session.dropWordsProgress = total % DROP_INTERVAL_WORDS;
+    const trainer = this.saveManager.loadTrainer();
+    const roll = Math.random();
+    let itemId = 'pokeball';
+    if (roll < 0.05) itemId = 'ultraball';
+    else if (roll < 0.17) itemId = 'greatball';
+    else if (roll < 0.28) itemId = 'razzberry';
+
+    trainer.inventory[itemId] = (trainer.inventory[itemId] || 0) + 1;
+    this.saveManager.saveNow(trainer);
+
+    const item = ITEMS_DATABASE[itemId];
+    const colorMode = detectColorMode();
+    const dim = colorMode === 'none' ? '' : C.dim;
+    const cyan = colorMode === 'none' ? '' : C.cyan;
+    const reset = colorMode === 'none' ? '' : C.reset;
+    console.log(`${dim}  [Drop] Found +1 ${cyan}${item?.name || itemId}${reset}${dim} (${trainer.inventory[itemId]} total)${reset}`);
+  }
+
   /**
    * Process a command or text string executed in terminal.
-   * Always spawns at most ONE Pokemon per trigger and coordinates via an atomic lock file
-   * so concurrent hooks or watcher instances never double-spawn.
+   * Always spawns at most ONE wild Pokemon per trigger, respects cooldowns and active encounters,
+   * and coordinates via an atomic lock file so concurrent hooks never double-spawn.
    */
   public async processInput(text: string): Promise<boolean> {
     if (!text) return false;
 
-    // Filter out internal pokecode commands
     const trimmed = text.trim();
     if (!trimmed || trimmed.startsWith('pokecode') || trimmed.startsWith('_pokecode')) {
       return false;
     }
 
-    // Split words by whitespace
     const words = trimmed.split(/\s+/).filter(w => w.length > 0);
     const wordCount = words.length;
     if (wordCount === 0) return false;
@@ -177,14 +371,22 @@ export class WordTracker {
     this.session.wordsTyped += wordCount;
     this.session.totalWords += wordCount;
     this.session.lastCommand = trimmed;
+    this.maybeAwardItemDrop(wordCount);
 
     // Check if target words (default 8) threshold reached
     if (this.session.wordsTyped >= this.session.targetWords) {
       this.session.wordsTyped = this.session.wordsTyped % this.session.targetWords;
 
-      // Guard against duplicate/overlapping spawns (in-process AND cross-process)
+      // Do not replace a waiting wild encounter
+      const existing = this.getActiveEncounter();
+      if (existing) {
+        this.saveSession();
+        return false;
+      }
+
+      // Guard against rapid spawns (spawn cooldown + in-process + cross-process lock)
       const now = Date.now();
-      const cooldownHit = typeof this.session.lastSpawnAt === 'number' && (now - this.session.lastSpawnAt) < 1200;
+      const cooldownHit = typeof this.session.lastSpawnAt === 'number' && (now - this.session.lastSpawnAt) < SPAWN_COOLDOWN_MS;
       if (this.activeSpawn || cooldownHit) {
         this.saveSession();
         return false;
@@ -195,20 +397,16 @@ export class WordTracker {
         return false;
       }
 
-      // Re-check persisted state inside lock in case another process just spawned
       const locked = this.loadSession();
-      if (typeof locked.lastSpawnAt === 'number' && (Date.now() - locked.lastSpawnAt) < 1200) {
+      if (typeof locked.lastSpawnAt === 'number' && (Date.now() - locked.lastSpawnAt) < SPAWN_COOLDOWN_MS) {
         this.releaseSpawnLock();
         return false;
       }
 
-      this.session.totalSpawns += 1;
-      this.session.lastSpawnAt = Date.now();
       this.saveSession();
-
       this.activeSpawn = true;
       try {
-        await this.triggerTerminalSpawn();
+        await this.createWildEncounter(false);
         return true;
       } finally {
         this.activeSpawn = false;
@@ -221,40 +419,169 @@ export class WordTracker {
   }
 
   /**
-   * Spawns wild Pokémon directly into the terminal output
+   * Manually summon a wild Pokemon encounter (respects active encounter + manual spawn cooldown).
    */
-  public async triggerTerminalSpawn(): Promise<void> {
-    const trainer = this.saveManager.loadTrainer();
-    const streak = Math.min(100, Math.floor(this.session.totalWords / 4));
-    const encounter = this.spawnEngine.generateEncounter(trainer, streak);
-    const pokemon = encounter.pokemon;
-    const species = encounter.species;
+  public async triggerTerminalSpawn(isManual = true): Promise<boolean> {
+    const colorMode = detectColorMode();
+    const yellow = colorMode === 'none' ? '' : C.yellow;
+    const cyan = colorMode === 'none' ? '' : C.cyan;
+    const dim = colorMode === 'none' ? '' : C.dim;
+    const reset = colorMode === 'none' ? '' : C.reset;
 
-    // Auto-throw a Pokéball
-    const ballType = (trainer.inventory['pokeball'] || 0) > 0 ? 'pokeball' : 'greatball';
-    const hasBall = (trainer.inventory[ballType] || 0) > 0;
-    let caught = false;
-
-    if (hasBall) {
-      trainer.inventory[ballType] -= 1;
-      const catchResult = this.spawnEngine.attemptCatch(encounter, 1.2);
-      caught = catchResult.success;
-    } else {
-      // Free starter ball if out of stock
-      trainer.inventory['pokeball'] = 5;
-      caught = true;
+    const existing = this.getActiveEncounter();
+    if (existing) {
+      const ttl = formatDuration(existing.expiresAt - Date.now());
+      console.log(`\n${yellow}A wild ${existing.species.name} (Lv.${existing.pokemon.level}) is already waiting!${reset}`);
+      console.log(`${dim}Attempts left: ${existing.turnsRemaining}/${existing.maxTurns} | Flees in: ${ttl}${reset}`);
+      console.log(`Run ${cyan}pokecode catch${reset}, ${cyan}pokecode berry${reset}, or ${cyan}pokecode flee${reset}.\n`);
+      return false;
     }
 
-    // If caught, register to party/box & pokedex
+    this.session = this.loadSession();
+    if (isManual) {
+      const now = Date.now();
+      const rem = typeof this.session.lastManualSpawnAt === 'number'
+        ? MANUAL_SPAWN_COOLDOWN_MS - (now - this.session.lastManualSpawnAt)
+        : 0;
+      if (rem > 0) {
+        console.log(`\n${yellow}Spawn cooldown active!${reset} Wait ${cyan}${Math.ceil(rem / 1000)}s${reset} before summoning another wild Pokemon.\n`);
+        return false;
+      }
+    }
+
+    if (!this.acquireSpawnLock()) {
+      console.log(`\n${dim}Another encounter is spawning right now. Try again in a moment.${reset}\n`);
+      return false;
+    }
+
+    try {
+      await this.createWildEncounter(isManual);
+      return true;
+    } finally {
+      this.releaseSpawnLock();
+    }
+  }
+
+  private async createWildEncounter(isManual: boolean): Promise<void> {
+    const trainer = this.saveManager.loadTrainer();
+    const streak = Math.min(100, Math.floor(this.session.totalWords / 4));
+    const baseEnc = this.spawnEngine.generateEncounter(trainer, streak);
+    const { pokemon, species } = baseEnc;
+
+    const maxTurns = MAX_TURNS_BY_RARITY[species.rarity] ?? 4;
+    const now = Date.now();
+    const active: ActiveTerminalEncounter = {
+      encounterId: baseEnc.encounterId,
+      pokemon,
+      species,
+      turnsRemaining: maxTurns,
+      maxTurns,
+      berryMultiplier: 1.0,
+      spawnedAt: now,
+      expiresAt: now + ENCOUNTER_TTL_MS
+    };
+
+    // Register as SEEN (never auto-caught!)
+    const entry = trainer.pokedex[species.id] || {
+      speciesId: species.id,
+      seen: true,
+      caught: false,
+      caughtCount: 0,
+      shinyCaught: false
+    };
+    entry.seen = true;
+    trainer.pokedex[species.id] = entry;
+    this.saveManager.saveNow(trainer);
+
+    this.session.totalSpawns += 1;
+    this.session.lastSpawnAt = now;
+    if (isManual) {
+      this.session.lastManualSpawnAt = now;
+    }
+    this.saveSession();
+    this.saveActiveEncounter(active);
+
+    await this.renderEncounterBanner(active, trainer.inventory);
+    this.sendDesktopNotification(species.name, pokemon.level, pokemon.isShiny);
+  }
+
+  /**
+   * Throw a Poke Ball at the currently active wild encounter.
+   */
+  public async catchActive(ballInput?: string): Promise<CatchActionResult> {
+    const active = this.getActiveEncounter();
+    if (!active) {
+      return {
+        ok: false,
+        caught: false,
+        fled: false,
+        message: 'No wild Pokemon is currently here. Type to spawn one or run: pokecode spawn'
+      };
+    }
+
+    const now = Date.now();
+    const lastThrow = active.lastThrowAt ?? this.loadSession().lastThrowAt;
+    if (typeof lastThrow === 'number' && (now - lastThrow) < CATCH_COOLDOWN_MS) {
+      const waitSec = Math.ceil((CATCH_COOLDOWN_MS - (now - lastThrow)) / 1000);
+      return {
+        ok: false,
+        caught: false,
+        fled: false,
+        cooldownSec: waitSec,
+        message: `Catch cooldown! Wait ${waitSec}s before throwing another ball.`
+      };
+    }
+
+    const key = (ballInput || 'pokeball').toLowerCase().trim();
+    const ballId = BALL_ALIASES[key];
+    if (!ballId || !ITEMS_DATABASE[ballId] || ITEMS_DATABASE[ballId].category !== 'BALL') {
+      return {
+        ok: false,
+        caught: false,
+        fled: false,
+        message: `Unknown ball "${ballInput}". Use: pokeball (pb), greatball (gb), ultraball (ub), or masterball (mb).`
+      };
+    }
+
+    const trainer = this.saveManager.loadTrainer();
+    const owned = trainer.inventory[ballId] || 0;
+    if (owned <= 0) {
+      return {
+        ok: false,
+        caught: false,
+        fled: false,
+        message: `You have 0 ${ITEMS_DATABASE[ballId].name}s! Type more commands to earn item drops.`
+      };
+    }
+
+    const ball = ITEMS_DATABASE[ballId];
+    trainer.inventory[ballId] = owned - 1;
+
+    const ballMult = ball.catchBonus || 1.0;
+    const berryMult = active.berryMultiplier || 1.0;
+    const effectiveRate = computeTerminalCatchRate(active.species, ballMult, berryMult);
+
+    this.session = this.loadSession();
+    this.session.lastThrowAt = now;
+    active.lastThrowAt = now;
+
+    // Berry applies to this throw only
+    const berryLabel = active.berryName ? ` + ${active.berryName}` : '';
+    active.berryMultiplier = 1.0;
+    active.berryName = undefined;
+
+    const roll = Math.random() * 100;
+    const caught = ballMult >= 999 || roll <= effectiveRate;
+
     if (caught) {
       if (trainer.party.length < 6) {
-        trainer.party.push(pokemon);
+        trainer.party.push(active.pokemon);
       } else {
-        trainer.box.push(pokemon);
+        trainer.box.push(active.pokemon);
       }
 
-      const pEntry = trainer.pokedex[pokemon.speciesId] || {
-        speciesId: pokemon.speciesId,
+      const pEntry = trainer.pokedex[active.pokemon.speciesId] || {
+        speciesId: active.pokemon.speciesId,
         seen: true,
         caught: false,
         caughtCount: 0,
@@ -263,38 +590,144 @@ export class WordTracker {
       pEntry.seen = true;
       pEntry.caught = true;
       pEntry.caughtCount += 1;
-      if (pokemon.isShiny) pEntry.shinyCaught = true;
-      trainer.pokedex[pokemon.speciesId] = pEntry;
+      if (!pEntry.firstCaughtAt) pEntry.firstCaughtAt = now;
+      if (active.pokemon.isShiny) pEntry.shinyCaught = true;
+      trainer.pokedex[active.pokemon.speciesId] = pEntry;
 
-      // Award XP to active Buddy Pokémon
+      let extra = '';
       const buddy = trainer.party.find(p => p.instanceId === trainer.activeBuddyId) || trainer.party[0];
-      let levelUpMsg = '';
       if (buddy) {
-        const xpGain = Math.floor(species.baseXpYield * 0.7);
+        const xpGain = Math.floor(active.species.baseXpYield * 0.7);
         const lvlRes = this.evolutionEngine.addXp(buddy, xpGain);
         if (lvlRes.evolved && lvlRes.newSpecies) {
-          levelUpMsg = `WHAT?! ${buddy.nickname} evolved into ${lvlRes.newSpecies.name}!`;
+          extra = ` WHAT?! ${buddy.nickname} evolved into ${lvlRes.newSpecies.name}!`;
         } else if (lvlRes.leveledUp) {
-          levelUpMsg = `[LEVEL UP] ${buddy.nickname} grew to Lv. ${buddy.level}!`;
+          extra = ` [LEVEL UP] ${buddy.nickname} grew to Lv. ${buddy.level}!`;
         }
       }
 
+      this.session.totalCaught = (this.session.totalCaught || 0) + 1;
+      this.saveSession();
       this.saveManager.saveNow(trainer);
-      await this.renderSpawnBanner(encounter, caught, levelUpMsg);
-      this.sendDesktopNotification(species.name, pokemon.level, pokemon.isShiny);
-    } else {
-      await this.renderSpawnBanner(encounter, false);
-      this.sendDesktopNotification(species.name, pokemon.level, pokemon.isShiny, false);
+      this.clearActiveEncounter();
+
+      return {
+        ok: true,
+        caught: true,
+        fled: false,
+        catchRatePct: effectiveRate,
+        ballUsed: ball.name,
+        message: `${ball.icon} Threw ${ball.name}${berryLabel} (${effectiveRate}% odds)... Gotcha! ${active.species.name} was caught!${extra}`
+      };
     }
+
+    // Failed throw: decrement attempts and check flee chance
+    active.turnsRemaining -= 1;
+    const fleeChance = FLEE_CHANCE_BY_RARITY[active.species.rarity] ?? 0.25;
+    const fled = active.turnsRemaining <= 0 || Math.random() < fleeChance;
+
+    this.saveSession();
+    this.saveManager.saveNow(trainer);
+
+    if (fled) {
+      this.clearActiveEncounter();
+      return {
+        ok: true,
+        caught: false,
+        fled: true,
+        catchRatePct: effectiveRate,
+        ballUsed: ball.name,
+        message: `${ball.icon} Threw ${ball.name}${berryLabel} (${effectiveRate}% odds)... Oh no! ${active.species.name} broke free and fled!`
+      };
+    }
+
+    this.saveActiveEncounter(active);
+    return {
+      ok: true,
+      caught: false,
+      fled: false,
+      catchRatePct: effectiveRate,
+      ballUsed: ball.name,
+      message: `${ball.icon} Threw ${ball.name}${berryLabel} (${effectiveRate}% odds)... Aargh! So close! (${active.turnsRemaining}/${active.maxTurns} attempts left, ${Math.ceil(CATCH_COOLDOWN_MS / 1000)}s cooldown)`
+    };
   }
 
-  private async renderSpawnBanner(encounter: any, caught: boolean, extraMsg: string = ''): Promise<void> {
-    const { pokemon, species } = encounter;
+  /**
+   * Feed a berry to the active wild Pokemon to calm it and boost catch odds for the next throw.
+   */
+  public useBerry(berryInput?: string): BerryActionResult {
+    const active = this.getActiveEncounter();
+    if (!active) {
+      return {
+        ok: false,
+        message: 'No wild Pokemon is currently here to feed.'
+      };
+    }
 
+    if (active.berryMultiplier > 1.0) {
+      return {
+        ok: false,
+        message: `${active.species.name} is already calmed by a ${active.berryName}! Throw a ball first.`
+      };
+    }
+
+    const key = (berryInput || 'razzberry').toLowerCase().trim();
+    const berryId = BERRY_ALIASES[key];
+    if (!berryId || !ITEMS_DATABASE[berryId] || ITEMS_DATABASE[berryId].category !== 'BERRY') {
+      return {
+        ok: false,
+        message: `Unknown berry "${berryInput}". Use: razzberry (rz) or goldenrazz (gr).`
+      };
+    }
+
+    const trainer = this.saveManager.loadTrainer();
+    const owned = trainer.inventory[berryId] || 0;
+    if (owned <= 0) {
+      return {
+        ok: false,
+        message: `You have 0 ${ITEMS_DATABASE[berryId].name}s!`
+      };
+    }
+
+    const berry = ITEMS_DATABASE[berryId];
+    trainer.inventory[berryId] = owned - 1;
+    active.berryMultiplier = berryId === 'goldenrazz' ? 2.2 : 1.35;
+    active.berryName = berry.name;
+
+    this.saveManager.saveNow(trainer);
+    this.saveActiveEncounter(active);
+
+    const newRate = computeTerminalCatchRate(active.species, 1.0, active.berryMultiplier);
+    return {
+      ok: true,
+      berryUsed: berry.name,
+      catchRatePct: newRate,
+      message: `${berry.icon} Fed ${berry.name} to ${active.species.name}! Next throw boosted (Poke Ball odds: ${newRate}%).`
+    };
+  }
+
+  /**
+   * Walk away from the active wild encounter.
+   */
+  public fleeEncounter(): { fled: boolean; message: string } {
+    const active = this.getActiveEncounter();
+    if (!active) {
+      return { fled: false, message: 'No active wild encounter to flee from.' };
+    }
+    this.clearActiveEncounter();
+    return { fled: true, message: `Got away safely from wild ${active.species.name}.` };
+  }
+
+  private async renderEncounterBanner(
+    active: ActiveTerminalEncounter,
+    inventory: Record<string, number>
+  ): Promise<void> {
+    const { pokemon, species } = active;
     const primaryType = species.types[0] || 'Normal';
     const borderRgb: [number, number, number] = pokemon.isShiny
       ? [250, 214, 78]
       : (TYPE_RGB[primaryType] || [229, 192, 123]);
+
     const colorMode = detectColorMode();
     const border = colorMode === 'none'
       ? ''
@@ -308,12 +741,10 @@ export class WordTracker {
     const cyan = colorMode === 'none' ? '' : C.cyan;
     const yellow = colorMode === 'none' ? '' : C.yellow;
     const green = colorMode === 'none' ? '' : C.green;
-    const red = colorMode === 'none' ? '' : C.red;
     const shinyTag = pokemon.isShiny ? ` ${yellow}${bold}[SHINY]${reset}` : '';
 
-    // Size the ASCII bitmap to fit comfortably inside the terminal without wrapping or clipping
     const termCols = process.stdout.columns || 84;
-    const innerBoxW = Math.min(80, Math.max(52, termCols - 4));
+    const innerBoxW = Math.min(80, Math.max(56, termCols - 4));
     const artInnerW = Math.min(68, innerBoxW - 8);
     const spriteLines = await getAsciiSpriteAsync(species.id, {
       width: artInnerW,
@@ -353,9 +784,16 @@ export class WordTracker {
       })
       .join(`${dim}/${reset}`);
 
+    const pbRate = computeTerminalCatchRate(species, 1.0, active.berryMultiplier);
+    const pbCount = inventory.pokeball || 0;
+    const gbCount = inventory.greatball || 0;
+    const ubCount = inventory.ultraball || 0;
+    const rzCount = inventory.razzberry || 0;
+    const ttl = formatDuration(active.expiresAt - Date.now());
+
     console.log('');
     console.log(`${border}╔${hr}╗${reset}`);
-    console.log(padLine(`  ${bold}${border}WILD POKEMON ENCOUNTER!${reset} ${dim}(8 Words Typed in Terminal)${reset}`));
+    console.log(padLine(`  ${bold}${border}WILD POKEMON APPEARED!${reset} ${dim}(Flees in ${ttl})${reset}`));
     console.log(`${border}╠${hr}╣${reset}`);
 
     for (const line of spriteLines) {
@@ -364,30 +802,20 @@ export class WordTracker {
 
     console.log(`${border}╠${hr}╣${reset}`);
     console.log(padLine(`  ${bold}${white}#${String(species.id).padStart(3, '0')} ${species.name}${reset}${shinyTag}  ${cyan}Lv.${pokemon.level}${reset}  ${dim}|${reset}  ${typeBadges}  ${dim}|${reset}  ${species.rarity}`));
-    console.log(padLine(`  ${dim}HP:${reset} ${pokemon.stats.hp}/${pokemon.stats.maxHp}  ${dim}|${reset}  ${dim}Words:${reset} ${yellow}${this.session.totalWords}${reset}  ${dim}|${reset}  ${dim}Spawns:${reset} ${green}${this.session.totalSpawns}${reset}`));
-    console.log(padLine(
-      caught
-        ? `  ${red}[PB]${reset} ${bold}Threw Poke Ball...${reset} ${green}${bold}Gotcha! ${species.name} was caught!${reset}`
-        : `  ${red}[PB]${reset} ${dim}Threw Poke Ball... Oh no! ${species.name} escaped!${reset}`
-    ));
-
-    if (extraMsg) {
-      console.log(padLine(`  ${cyan}${bold}${extraMsg}${reset}`));
-    }
-
+    console.log(padLine(`  ${dim}HP:${reset} ${pokemon.stats.hp}/${pokemon.stats.maxHp}  ${dim}|${reset}  ${dim}Catch (PB):${reset} ${yellow}${pbRate}%${reset}  ${dim}|${reset}  ${dim}Attempts:${reset} ${green}${active.turnsRemaining}/${active.maxTurns}${reset}`));
+    console.log(padLine(`  ${dim}Bag:${reset} [PB]${pbCount} [GB]${gbCount} [UB]${ubCount} [RZ]${rzCount}  ${dim}|${reset}  ${dim}Spawns:${reset} ${this.session.totalSpawns}`));
+    console.log(padLine(`  ${green}pokecode catch [pb|gb|ub|mb]${reset}  ${dim}|${reset}  ${cyan}pokecode berry [rz|gr]${reset}  ${dim}|${reset}  ${dim}pokecode flee${reset}`));
     console.log(`${border}╚${hr}╝${reset}\n`);
   }
 
-  private sendDesktopNotification(pokemonName: string, level: number, isShiny: boolean, caught: boolean = true): void {
+  private sendDesktopNotification(pokemonName: string, level: number, isShiny: boolean): void {
     const title = `VS POKECODE: Wild ${pokemonName}!`;
     const shinyStr = isShiny ? ' [Shiny]' : '';
-    const body = caught
-      ? `A wild Lv.${level} ${pokemonName}${shinyStr} appeared and was caught in your Poke Ball!`
-      : `A wild Lv.${level} ${pokemonName}${shinyStr} appeared, but fled!`;
+    const body = `A wild Lv.${level} ${pokemonName}${shinyStr} appeared! Run 'pokecode catch' to catch it.`;
 
     try {
       if (process.platform === 'linux' && (process.env.DISPLAY || process.env.WAYLAND_DISPLAY)) {
-        const child = execFile('notify-send', ['-t', '3000', title, body], () => {});
+        const child = execFile('notify-send', ['-t', '3500', title, body], () => {});
         child.on('error', () => {});
       } else if (process.platform === 'darwin') {
         const safeTitle = title.replace(/"/g, '\\"');
