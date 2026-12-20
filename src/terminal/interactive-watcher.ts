@@ -32,7 +32,7 @@ export function startInteractiveWatcher(): void {
 
   rl.prompt();
 
-  rl.on('line', (line: string) => {
+  rl.on('line', async (line: string) => {
     const trimmed = line.trim();
     if (trimmed.toLowerCase() === 'exit' || trimmed.toLowerCase() === 'quit') {
       rl.close();
@@ -46,7 +46,7 @@ export function startInteractiveWatcher(): void {
       const target = session.targetWords || 8;
 
       console.log(`${C.dim}Typed ${words.length} words. Progress: [${(currentWords + words.length) % target}/${target} words]${C.reset}`);
-      tracker.processInput(line);
+      await tracker.processInput(line);
     }
 
     rl.prompt();

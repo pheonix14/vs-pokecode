@@ -220,6 +220,19 @@ export const ANSI_SPRITES: Record<number, string[]> = {
   ]
 };
 
+import { getPokemonAsciiAsync, AsciiRenderOptions } from './ascii-renderer';
+
 export function getSprite(speciesId: number): string[] {
   return ANSI_SPRITES[speciesId] || ANSI_SPRITES[25];
+}
+
+export async function getAsciiSpriteAsync(
+  speciesId: number,
+  options: AsciiRenderOptions = {}
+): Promise<string[]> {
+  try {
+    return await getPokemonAsciiAsync(speciesId, options);
+  } catch (_) {
+    return getSprite(speciesId);
+  }
 }

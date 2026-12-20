@@ -5,8 +5,33 @@ import { exec } from 'child_process';
 import { SaveManager } from '../storage/save-manager';
 import { SpawnEngine } from '../core/spawn-engine';
 import { EvolutionEngine } from '../core/evolution-engine';
-import { getSprite } from './sprites';
-import { POKEMON_BY_ID } from '../data/pokemon-db';
+import { getAsciiSpriteAsync } from './sprites';
+import { visibleLength } from './ascii-renderer';
+
+const TYPE_RGB: Record<string, [number, number, number]> = {
+  Normal: [190, 188, 168],
+  Fire: [248, 128, 62],
+  Water: [82, 168, 250],
+  Grass: [92, 208, 114],
+  Electric: [250, 212, 62],
+  Ice: [122, 226, 232],
+  Fighting: [222, 86, 78],
+  Poison: [192, 98, 226],
+  Ground: [224, 182, 96],
+  Flying: [152, 164, 248],
+  Psychic: [248, 108, 168],
+  Bug: [168, 204, 62],
+  Rock: [196, 174, 104],
+  Ghost: [148, 108, 224],
+  Dragon: [126, 106, 250],
+  Steel: [178, 192, 210],
+  Fairy: [244, 152, 206],
+  Dark: [148, 126, 168]
+};
+
+function rgbFg(rgb: [number, number, number]): string {
+  return `\x1b[38;2;${rgb[0]};${rgb[1]};${rgb[2]}m`;
+}
 
 const C = {
   reset: '\x1b[0m',
@@ -88,7 +113,7 @@ export class WordTracker {
   /**
    * Process a command or text string executed in terminal
    */
-  public processInput(text: string): boolean {
+  public async processInput(text: string): Promise<boolean> {
     if (!this.session.enabled || !text) return false;
 
     // Filter out internal pokecode commands
@@ -114,11 +139,15 @@ export class WordTracker {
       this.session.wordsTyped = this.session.wordsTyped % this.session.targetWords;
       this.session.totalSpawns += spawnsToTrigger;
 
+      // Save session before rendering so counts stay accurate even if interrupted
+      this.saveSession();
+
       // Trigger wild Pokémon spawn in terminal!
       for (let i = 0; i < Math.min(3, spawnsToTrigger); i++) {
-        this.triggerTerminalSpawn();
+        await this.triggerTerminalSpawn();
         spawned = true;
       }
+      return spawned;
     }
 
     this.saveSession();
@@ -128,7 +157,7 @@ export class WordTracker {
   /**
    * Spawns wild Pokémon directly into the terminal output
    */
-  public triggerTerminalSpawn(): void {
+  public async triggerTerminalSpawn(): Promise<void> {
     const trainer = this.saveManager.loadTrainer();
     const streak = Math.min(100, Math.floor(this.session.totalWords / 4));
     const encounter = this.spawnEngine.generateEncounter(trainer, streak);
@@ -178,54 +207,92 @@ export class WordTracker {
         const xpGain = Math.floor(species.baseXpYield * 0.7);
         const lvlRes = this.evolutionEngine.addXp(buddy, xpGain);
         if (lvlRes.evolved && lvlRes.newSpecies) {
-          levelUpMsg = `\n  ${C.magenta}${C.bold}WHAT?! ${buddy.nickname} evolved into ${lvlRes.newSpecies.name}!${C.reset}`;
+          levelUpMsg = `WHAT?! ${buddy.nickname} evolved into ${lvlRes.newSpecies.name}!`;
         } else if (lvlRes.leveledUp) {
-          levelUpMsg = `\n  ${C.cyan}${C.bold}[LEVEL UP] ${buddy.nickname} grew to Lv. ${buddy.level}!${C.reset}`;
+          levelUpMsg = `[LEVEL UP] ${buddy.nickname} grew to Lv. ${buddy.level}!`;
         }
       }
 
       this.saveManager.saveNow(trainer);
-      this.renderSpawnBanner(encounter, caught, levelUpMsg);
+      await this.renderSpawnBanner(encounter, caught, levelUpMsg);
       this.sendDesktopNotification(species.name, pokemon.level, pokemon.isShiny);
     } else {
-      this.renderSpawnBanner(encounter, false);
+      await this.renderSpawnBanner(encounter, false);
       this.sendDesktopNotification(species.name, pokemon.level, pokemon.isShiny, false);
     }
   }
 
-  private renderSpawnBanner(encounter: any, caught: boolean, extraMsg: string = ''): void {
+  private async renderSpawnBanner(encounter: any, caught: boolean, extraMsg: string = ''): Promise<void> {
     const { pokemon, species } = encounter;
     const shiny = pokemon.isShiny ? ` ${C.yellow}${C.bold}[SHINY]${C.reset}` : '';
-    const spriteLines = getSprite(species.id);
+
+    const primaryType = species.types[0] || 'Normal';
+    const borderRgb: [number, number, number] = pokemon.isShiny
+      ? [250, 214, 78]
+      : (TYPE_RGB[primaryType] || [229, 192, 123]);
+    const border = rgbFg(borderRgb);
+
+    // Size the ASCII bitmap to fit comfortably inside the terminal without wrapping or clipping
+    const termCols = process.stdout.columns || 84;
+    const innerBoxW = Math.min(80, Math.max(52, termCols - 4));
+    const artInnerW = Math.min(68, innerBoxW - 8);
+    const spriteLines = await getAsciiSpriteAsync(species.id, {
+      width: artInnerW,
+      maxHeight: 30,
+      isShiny: pokemon.isShiny,
+      style: 'depth',
+      fillBackground: true,
+      auraGlow: true,
+      edgeChars: true,
+      paddingX: 3,
+      paddingY: 1,
+      accentRgb: borderRgb
+    });
+
+    const artWidth = spriteLines.reduce((m, l) => Math.max(m, visibleLength(l)), 0);
+    const boxW = Math.max(innerBoxW, artWidth + 2);
+    const hr = '═'.repeat(boxW);
+
+    const padLine = (content: string): string => {
+      const vis = visibleLength(content);
+      const pad = Math.max(0, boxW - vis);
+      return `${border}║${C.reset}${content}${' '.repeat(pad)}${border}║${C.reset}`;
+    };
+
+    const centerLine = (content: string): string => {
+      const vis = visibleLength(content);
+      const leftPad = Math.max(0, Math.floor((boxW - vis) / 2));
+      const rightPad = Math.max(0, boxW - vis - leftPad);
+      return `${border}║${C.reset}${' '.repeat(leftPad)}${content}${' '.repeat(rightPad)}${border}║${C.reset}`;
+    };
+
+    const typeBadges = species.types
+      .map((t: string) => `${rgbFg(TYPE_RGB[t] || [220, 220, 220])}${C.bold}${t}${C.reset}`)
+      .join(`${C.dim}/${C.reset}`);
 
     console.log('');
-    console.log(`${C.yellow}╔══════════════════════════════════════════════════════════════════════════╗${C.reset}`);
-    console.log(`${C.yellow}║${C.reset}  ${C.bold}WILD POKEMON ENCOUNTER!${C.reset} ${C.dim}(8 Words Typed in Terminal)${C.reset}               ${C.yellow}║${C.reset}`);
-    console.log(`${C.yellow}╠══════════════════════════════════════════════════════════════════════════╣${C.reset}`);
+    console.log(`${border}╔${hr}╗${C.reset}`);
+    console.log(padLine(`  ${C.bold}${border}WILD POKEMON ENCOUNTER!${C.reset} ${C.dim}(8 Words Typed in Terminal)${C.reset}`));
+    console.log(`${border}╠${hr}╣${C.reset}`);
 
-    const infoLines = [
-      ` ${C.bold}${C.white}${species.name}${C.reset}${shiny}  ${C.cyan}Lv.${pokemon.level}${C.reset}`,
-      ` ${C.dim}Type:${C.reset} ${species.types.join('/')}  |  ${C.dim}Rarity:${C.reset} ${species.rarity}`,
-      ` ${C.dim}HP:${C.reset}   ${pokemon.stats.hp} / ${pokemon.stats.maxHp}`,
-      ` `,
-      caught
-        ? ` ${C.red}[PB]${C.reset} ${C.bold}Threw Poke Ball...${C.reset} ${C.green}${C.bold}Gotcha! ${species.name} was caught!${C.reset}`
-        : ` ${C.red}[PB]${C.reset} ${C.dim}Threw Poke Ball... Oh no! ${species.name} escaped!${C.reset}`,
-      ` ${C.dim}Total Words Typed:${C.reset} ${C.yellow}${this.session.totalWords}${C.reset} | ${C.dim}Spawns:${C.reset} ${C.green}${this.session.totalSpawns}${C.reset}`
-    ];
-
-    const maxLines = Math.max(spriteLines.length, infoLines.length);
-    for (let i = 0; i < maxLines; i++) {
-      const sprite = spriteLines[i] || '                  ';
-      const info = infoLines[i] || '';
-      console.log(`  ${sprite}   ${info}`);
+    for (const line of spriteLines) {
+      console.log(centerLine(line));
     }
+
+    console.log(`${border}╠${hr}╣${C.reset}`);
+    console.log(padLine(`  ${C.bold}${C.white}#${String(species.id).padStart(3, '0')} ${species.name}${C.reset}${shiny}  ${C.cyan}Lv.${pokemon.level}${C.reset}  ${C.dim}|${C.reset}  ${typeBadges}  ${C.dim}|${C.reset}  ${species.rarity}`));
+    console.log(padLine(`  ${C.dim}HP:${C.reset} ${pokemon.stats.hp}/${pokemon.stats.maxHp}  ${C.dim}|${C.reset}  ${C.dim}Words:${C.reset} ${C.yellow}${this.session.totalWords}${C.reset}  ${C.dim}|${C.reset}  ${C.dim}Spawns:${C.reset} ${C.green}${this.session.totalSpawns}${C.reset}`));
+    console.log(padLine(
+      caught
+        ? `  ${C.red}[PB]${C.reset} ${C.bold}Threw Poke Ball...${C.reset} ${C.green}${C.bold}Gotcha! ${species.name} was caught!${C.reset}`
+        : `  ${C.red}[PB]${C.reset} ${C.dim}Threw Poke Ball... Oh no! ${species.name} escaped!${C.reset}`
+    ));
 
     if (extraMsg) {
-      console.log(extraMsg);
+      console.log(padLine(`  ${C.cyan}${C.bold}${extraMsg}${C.reset}`));
     }
 
-    console.log(`${C.yellow}╚══════════════════════════════════════════════════════════════════════════╝${C.reset}\n`);
+    console.log(`${border}╚${hr}╝${C.reset}\n`);
   }
 
   private sendDesktopNotification(pokemonName: string, level: number, isShiny: boolean, caught: boolean = true): void {

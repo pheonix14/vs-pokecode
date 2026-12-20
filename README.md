@@ -11,7 +11,7 @@
 2. **Terminal Plugin**: Running commands in your terminal tracks words. Every 8 words typed triggers a wild Pokemon encounter directly in your console.
 3. **Coding Streaks & Multipliers**: Keep typing without pausing to build combos (up to 4.0x multiplier). Higher streaks boost encounter rarity and shiny odds (up to 6%).
 4. **Passive Item Drops**: Hitting coding milestones automatically rewards you with Poke Balls, Great Balls, Ultra Balls, and Razz Berries.
-5. **Wild Encounters**: When your meter reaches 100% or 8 words in terminal, a wild Pokemon spawns with pixel sprites.
+5. **Wild Encounters**: When your meter reaches 100% or 8 words in terminal, a wild Pokemon spawns with real-time colorful 3D-shaded ASCII art downloaded from PokeAPI artwork (with offline fallback).
 6. **Level Up & Evolution**: Your Pokemon gains EXP directly from your typing. Reach target levels (e.g. Charmander Lv. 16, Ivysaur Lv. 32) to witness dynamic evolutions.
 7. **Pokedex & Party Management**: Keep up to 6 Pokemon in your active battle party, assign any Pokemon as your companion, and complete your Pokedex.
 
@@ -50,8 +50,9 @@ vs-pokecode/
 │   │   └── save-manager.ts    # Debounced auto-save & migration engine
 │   ├── terminal/              # Terminal Shell Plugin & CLI
 │   │   ├── cli.ts             # Terminal CLI entry point
-│   │   ├── word-tracker.ts    # 8-word spawn engine & notification dispatcher
-│   │   ├── sprites.ts         # Colored ANSI pixel sprites
+│   │   ├── ascii-renderer.ts  # Pure-Node PNG decoder & colorful 3D ASCII art engine
+│   │   ├── word-tracker.ts    # 8-word spawn engine & type-themed encounter banner
+│   │   ├── sprites.ts         # ASCII sprite loader with offline ANSI fallback
 │   │   └── plugin-installer.ts# Shell hook installer for ~/.bashrc
 │   └── ui/
 │       ├── status-bar.ts      # Interactive status bar companion & alert
@@ -87,6 +88,7 @@ Commands:
 * `pokecode stats`: View trainer level, words typed, and companion stats
 * `pokecode dex`: View Pokedex discoveries
 * `pokecode spawn`: Manually summon a wild Pokemon
+* `pokecode ascii <name|id>`: Render any Pokemon (1-1025+) as real-time colorful ASCII art (`--shiny`, `--style=depth|color|mono`, `--width=N`, `--height=N`, `--no-bg`, `--no-glow`, `--no-edges`)
 * `pokecode off`: Disable shell plugin
 
 ### Option 2: VS Code Extension
@@ -94,7 +96,7 @@ Install the packaged extension:
 ```bash
 npm run build
 npm run package
-code --install-extension vs-pokecode-0.1.0.vsix
+code --install-extension vs-pokecode-0.2.0.vsix
 ```
 
 ### Option 3: Browser Live Preview

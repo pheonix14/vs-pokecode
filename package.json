@@ -2,7 +2,7 @@
   "name": "vs-pokecode",
   "displayName": "VS POKECODE",
   "description": "Spawn, battle, catch, and evolve Pokémon in real-time as you type code in VS Code!",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "publisher": "pokecode",
   "engines": {
     "vscode": "^1.85.0"
