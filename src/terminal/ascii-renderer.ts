@@ -359,11 +359,71 @@ function quantRgb(v: number, step = 4): number {
   return clamp(Math.round(v / step) * step, 0, 255);
 }
 
-function fgAnsi(r: number, g: number, b: number): string {
+export type ColorMode = 'truecolor' | '256' | 'none';
+
+/**
+ * Detect terminal color capability cross-platform (Linux, macOS Terminal.app, iTerm2, Windows Terminal, CI/dumb).
+ */
+export function detectColorMode(): ColorMode {
+  if (process.env.NO_COLOR !== undefined && process.env.NO_COLOR !== '') return 'none';
+  if (process.env.TERM === 'dumb') return 'none';
+  if (process.env.FORCE_COLOR === '3') return 'truecolor';
+  if (process.env.FORCE_COLOR === '0') return 'none';
+
+  const colorTerm = (process.env.COLORTERM || '').toLowerCase();
+  if (colorTerm.includes('truecolor') || colorTerm.includes('24bit')) return 'truecolor';
+
+  const termProgram = (process.env.TERM_PROGRAM || '').toLowerCase();
+  if (
+    termProgram === 'vscode' ||
+    termProgram === 'iterm.app' ||
+    termProgram === 'wezterm' ||
+    termProgram === 'hyper' ||
+    termProgram === 'ghostty' ||
+    termProgram === 'rio' ||
+    termProgram === 'warp'
+  ) {
+    return 'truecolor';
+  }
+  if (process.env.WT_SESSION || process.env.KONSOLE_VERSION) return 'truecolor';
+
+  const term = (process.env.TERM || '').toLowerCase();
+  if (term.includes('kitty') || term.includes('alacritty') || term.includes('ghostty') || term.includes('wezterm')) {
+    return 'truecolor';
+  }
+  // Default macOS Terminal.app and classic xterm-256color support 256 colors reliably
+  if (termProgram === 'apple_terminal' || term.includes('256color')) return '256';
+  // Fall back to 256-color if TTY looks modern, else plain ASCII when piped without FORCE_COLOR
+  if (process.stdout.isTTY) return '256';
+  return 'truecolor';
+}
+
+function rgbToAnsi256(r: number, g: number, b: number): number {
+  const cr = clamp(Math.round(r), 0, 255);
+  const cg = clamp(Math.round(g), 0, 255);
+  const cb = clamp(Math.round(b), 0, 255);
+  // Grayscale ramp check
+  if (Math.abs(cr - cg) < 8 && Math.abs(cg - cb) < 8 && Math.abs(cr - cb) < 8) {
+    const avg = (cr + cg + cb) / 3;
+    if (avg < 8) return 16;
+    if (avg > 248) return 231;
+    return Math.round(((avg - 8) / 247) * 24) + 232;
+  }
+  const ri = Math.round((cr / 255) * 5);
+  const gi = Math.round((cg / 255) * 5);
+  const bi = Math.round((cb / 255) * 5);
+  return 16 + 36 * ri + 6 * gi + bi;
+}
+
+function fgAnsi(r: number, g: number, b: number, mode: ColorMode = 'truecolor'): string {
+  if (mode === 'none') return '';
+  if (mode === '256') return `\x1b[38;5;${rgbToAnsi256(r, g, b)}m`;
   return `\x1b[38;2;${quantRgb(r)};${quantRgb(g)};${quantRgb(b)}m`;
 }
 
-function bgAnsi(r: number, g: number, b: number): string {
+function bgAnsi(r: number, g: number, b: number, mode: ColorMode = 'truecolor'): string {
+  if (mode === 'none') return '';
+  if (mode === '256') return `\x1b[48;5;${rgbToAnsi256(r, g, b)}m`;
   return `\x1b[48;2;${quantRgb(r)};${quantRgb(g)};${quantRgb(b)}m`;
 }
 
@@ -862,7 +922,8 @@ export function imageToAscii(img: DecodedImage, options: AsciiRenderOptions = {}
     }
   }
 
-  // Render lines with ANSI run-length batching (minimal escape codes!)
+  // Render lines with ANSI run-length batching (minimal escape codes!) and terminal color auto-detection
+  const colorMode = detectColorMode();
   const lines: string[] = [];
   const shinySparkle = options.isShiny === true;
 
@@ -887,7 +948,7 @@ export function imageToAscii(img: DecodedImage, options: AsciiRenderOptions = {}
 
       if (!isOpaque) {
         if (!fillBg) {
-          pushCell(RESET, ' ');
+          pushCell(colorMode === 'none' ? '' : RESET, ' ');
           continue;
         }
 
@@ -942,7 +1003,12 @@ export function imageToAscii(img: DecodedImage, options: AsciiRenderOptions = {}
           bgB = Math.round(bgB * 0.72);
         }
 
-        const code = useDepthBg ? `\x1b[49m${fgAnsi(bgR, bgG, bgB)}` : fgAnsi(bgR, bgG, bgB);
+        const code =
+          colorMode === 'none'
+            ? ''
+            : useDepthBg
+            ? `\x1b[49m${fgAnsi(bgR, bgG, bgB, colorMode)}`
+            : fgAnsi(bgR, bgG, bgB, colorMode);
         pushCell(code, ch);
       } else {
         const t = toned[cellIdx];
@@ -955,11 +1021,13 @@ export function imageToAscii(img: DecodedImage, options: AsciiRenderOptions = {}
           ch = pickEdgeChar(edgeGxGrid[cellIdx], edgeGyGrid[cellIdx]);
         }
 
-        if (!useColor) {
+        if (colorMode === 'none') {
+          pushCell('', ch);
+        } else if (!useColor) {
           const palette = isShinyMono ? FG_SHADES_SHINY : FG_SHADES_MONO;
           const shadeIdx = Math.min(palette.length - 1, Math.max(0, Math.round(t * (palette.length - 1))));
           const [sr, sg, sb] = palette[shadeIdx];
-          pushCell(fgAnsi(sr, sg, sb), ch);
+          pushCell(fgAnsi(sr, sg, sb, colorMode), ch);
         } else {
           const shaded = shadeColor(
             rGrid[cellIdx],
@@ -971,20 +1039,31 @@ export function imageToAscii(img: DecodedImage, options: AsciiRenderOptions = {}
             alphaGrid[cellIdx]
           );
           if (useDepthBg) {
-            const code = `${fgAnsi(shaded.fg[0], shaded.fg[1], shaded.fg[2])}${bgAnsi(shaded.bg[0], shaded.bg[1], shaded.bg[2])}`;
+            const code = `${fgAnsi(shaded.fg[0], shaded.fg[1], shaded.fg[2], colorMode)}${bgAnsi(shaded.bg[0], shaded.bg[1], shaded.bg[2], colorMode)}`;
             pushCell(code, ch);
           } else {
-            pushCell(fgAnsi(shaded.fg[0], shaded.fg[1], shaded.fg[2]), ch);
+            pushCell(fgAnsi(shaded.fg[0], shaded.fg[1], shaded.fg[2], colorMode), ch);
           }
         }
       }
     }
 
-    line += RESET;
+    line += colorMode === 'none' ? '' : RESET;
     lines.push(line);
   }
 
   return lines;
+}
+
+function isNetworkDownError(err: unknown): boolean {
+  const code = (err as any)?.code;
+  return (
+    code === 'ENOTFOUND' ||
+    code === 'EAI_AGAIN' ||
+    code === 'ENETUNREACH' ||
+    code === 'EHOSTUNREACH' ||
+    code === 'ECONNREFUSED'
+  );
 }
 
 /**
@@ -1006,12 +1085,16 @@ export async function fetchPokemonImage(speciesId: number, isShiny = false): Pro
     }
   }
 
+  if (process.env.POKECODE_OFFLINE === '1' || process.env.POKECODE_OFFLINE === 'true') {
+    throw new Error('Offline mode enabled (POKECODE_OFFLINE)');
+  }
+
   const urls = getImageUrls(speciesId, isShiny);
   let lastErr: unknown = null;
 
   for (const url of urls) {
     try {
-      const buf = await httpGetBuffer(url, 5500);
+      const buf = await httpGetBuffer(url, 3200);
       const img = decodePng(buf);
       try {
         fs.writeFileSync(cachePath, buf);
@@ -1019,6 +1102,8 @@ export async function fetchPokemonImage(speciesId: number, isShiny = false): Pro
       return img;
     } catch (err) {
       lastErr = err;
+      // Fail fast when DNS/network is unavailable instead of waiting on every mirror URL
+      if (isNetworkDownError(err)) break;
     }
   }
 

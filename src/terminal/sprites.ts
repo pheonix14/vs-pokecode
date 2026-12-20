@@ -220,10 +220,14 @@ export const ANSI_SPRITES: Record<number, string[]> = {
   ]
 };
 
-import { getPokemonAsciiAsync, AsciiRenderOptions } from './ascii-renderer';
+import { getPokemonAsciiAsync, AsciiRenderOptions, detectColorMode } from './ascii-renderer';
 
 export function getSprite(speciesId: number): string[] {
-  return ANSI_SPRITES[speciesId] || ANSI_SPRITES[25];
+  const lines = ANSI_SPRITES[speciesId] || ANSI_SPRITES[25];
+  if (detectColorMode() === 'none') {
+    return lines.map(l => l.replace(/\x1b\[[0-9;]*m/g, ''));
+  }
+  return lines;
 }
 
 export async function getAsciiSpriteAsync(

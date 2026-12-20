@@ -990,7 +990,7 @@ function getImageUrls(speciesId, isShiny) {
   ];
 }
 function httpGetBuffer(url, timeoutMs = 5500, maxRedirects = 4) {
-  return new Promise((resolve, reject) => {
+  return new Promise((resolve2, reject) => {
     const client = url.startsWith("https://") ? https : http;
     const req = client.get(
       url,
@@ -1004,7 +1004,7 @@ function httpGetBuffer(url, timeoutMs = 5500, maxRedirects = 4) {
         if (status >= 300 && status < 400 && res.headers.location && maxRedirects > 0) {
           res.resume();
           const nextUrl = new URL(res.headers.location, url).toString();
-          httpGetBuffer(nextUrl, timeoutMs, maxRedirects - 1).then(resolve, reject);
+          httpGetBuffer(nextUrl, timeoutMs, maxRedirects - 1).then(resolve2, reject);
           return;
         }
         if (status !== 200) {
@@ -1014,7 +1014,7 @@ function httpGetBuffer(url, timeoutMs = 5500, maxRedirects = 4) {
         }
         const chunks = [];
         res.on("data", (chunk) => chunks.push(chunk));
-        res.on("end", () => resolve(Buffer.concat(chunks)));
+        res.on("end", () => resolve2(Buffer.concat(chunks)));
         res.on("error", reject);
       }
     );
@@ -1239,10 +1239,49 @@ function hslToRgb(h, s, l) {
 function quantRgb(v, step = 4) {
   return clamp(Math.round(v / step) * step, 0, 255);
 }
-function fgAnsi(r, g, b) {
+function detectColorMode() {
+  if (process.env.NO_COLOR !== void 0 && process.env.NO_COLOR !== "") return "none";
+  if (process.env.TERM === "dumb") return "none";
+  if (process.env.FORCE_COLOR === "3") return "truecolor";
+  if (process.env.FORCE_COLOR === "0") return "none";
+  const colorTerm = (process.env.COLORTERM || "").toLowerCase();
+  if (colorTerm.includes("truecolor") || colorTerm.includes("24bit")) return "truecolor";
+  const termProgram = (process.env.TERM_PROGRAM || "").toLowerCase();
+  if (termProgram === "vscode" || termProgram === "iterm.app" || termProgram === "wezterm" || termProgram === "hyper" || termProgram === "ghostty" || termProgram === "rio" || termProgram === "warp") {
+    return "truecolor";
+  }
+  if (process.env.WT_SESSION || process.env.KONSOLE_VERSION) return "truecolor";
+  const term = (process.env.TERM || "").toLowerCase();
+  if (term.includes("kitty") || term.includes("alacritty") || term.includes("ghostty") || term.includes("wezterm")) {
+    return "truecolor";
+  }
+  if (termProgram === "apple_terminal" || term.includes("256color")) return "256";
+  if (process.stdout.isTTY) return "256";
+  return "truecolor";
+}
+function rgbToAnsi256(r, g, b) {
+  const cr = clamp(Math.round(r), 0, 255);
+  const cg = clamp(Math.round(g), 0, 255);
+  const cb = clamp(Math.round(b), 0, 255);
+  if (Math.abs(cr - cg) < 8 && Math.abs(cg - cb) < 8 && Math.abs(cr - cb) < 8) {
+    const avg = (cr + cg + cb) / 3;
+    if (avg < 8) return 16;
+    if (avg > 248) return 231;
+    return Math.round((avg - 8) / 247 * 24) + 232;
+  }
+  const ri = Math.round(cr / 255 * 5);
+  const gi = Math.round(cg / 255 * 5);
+  const bi = Math.round(cb / 255 * 5);
+  return 16 + 36 * ri + 6 * gi + bi;
+}
+function fgAnsi(r, g, b, mode = "truecolor") {
+  if (mode === "none") return "";
+  if (mode === "256") return `\x1B[38;5;${rgbToAnsi256(r, g, b)}m`;
   return `\x1B[38;2;${quantRgb(r)};${quantRgb(g)};${quantRgb(b)}m`;
 }
-function bgAnsi(r, g, b) {
+function bgAnsi(r, g, b, mode = "truecolor") {
+  if (mode === "none") return "";
+  if (mode === "256") return `\x1B[48;5;${rgbToAnsi256(r, g, b)}m`;
   return `\x1B[48;2;${quantRgb(r)};${quantRgb(g)};${quantRgb(b)}m`;
 }
 function getAlphaBounds(img, threshold = 24) {
@@ -1597,6 +1636,7 @@ function imageToAscii(img, options = {}) {
       }
     }
   }
+  const colorMode = detectColorMode();
   const lines = [];
   const shinySparkle = options.isShiny === true;
   for (let py = 0; py < totalH; py++) {
@@ -1617,7 +1657,7 @@ function imageToAscii(img, options = {}) {
       const isOpaque = inBounds && innerOpaque[cellIdx] === 1;
       if (!isOpaque) {
         if (!fillBg) {
-          pushCell(RESET, " ");
+          pushCell(colorMode === "none" ? "" : RESET, " ");
           continue;
         }
         const shadowRow = bottomOpaqueY + 1;
@@ -1657,7 +1697,7 @@ function imageToAscii(img, options = {}) {
           bgG = Math.round(bgG * 0.62);
           bgB = Math.round(bgB * 0.72);
         }
-        const code = useDepthBg ? `\x1B[49m${fgAnsi(bgR, bgG, bgB)}` : fgAnsi(bgR, bgG, bgB);
+        const code = colorMode === "none" ? "" : useDepthBg ? `\x1B[49m${fgAnsi(bgR, bgG, bgB, colorMode)}` : fgAnsi(bgR, bgG, bgB, colorMode);
         pushCell(code, ch);
       } else {
         const t = toned[cellIdx];
@@ -1667,11 +1707,13 @@ function imageToAscii(img, options = {}) {
         if (useEdgeChars && mag > 1.38 && !isEdge) {
           ch = pickEdgeChar(edgeGxGrid[cellIdx], edgeGyGrid[cellIdx]);
         }
-        if (!useColor) {
+        if (colorMode === "none") {
+          pushCell("", ch);
+        } else if (!useColor) {
           const palette = isShinyMono ? FG_SHADES_SHINY : FG_SHADES_MONO;
           const shadeIdx = Math.min(palette.length - 1, Math.max(0, Math.round(t * (palette.length - 1))));
           const [sr, sg, sb] = palette[shadeIdx];
-          pushCell(fgAnsi(sr, sg, sb), ch);
+          pushCell(fgAnsi(sr, sg, sb, colorMode), ch);
         } else {
           const shaded = shadeColor(
             rGrid[cellIdx],
@@ -1683,18 +1725,22 @@ function imageToAscii(img, options = {}) {
             alphaGrid[cellIdx]
           );
           if (useDepthBg) {
-            const code = `${fgAnsi(shaded.fg[0], shaded.fg[1], shaded.fg[2])}${bgAnsi(shaded.bg[0], shaded.bg[1], shaded.bg[2])}`;
+            const code = `${fgAnsi(shaded.fg[0], shaded.fg[1], shaded.fg[2], colorMode)}${bgAnsi(shaded.bg[0], shaded.bg[1], shaded.bg[2], colorMode)}`;
             pushCell(code, ch);
           } else {
-            pushCell(fgAnsi(shaded.fg[0], shaded.fg[1], shaded.fg[2]), ch);
+            pushCell(fgAnsi(shaded.fg[0], shaded.fg[1], shaded.fg[2], colorMode), ch);
           }
         }
       }
     }
-    line += RESET;
+    line += colorMode === "none" ? "" : RESET;
     lines.push(line);
   }
   return lines;
+}
+function isNetworkDownError(err) {
+  const code = err?.code;
+  return code === "ENOTFOUND" || code === "EAI_AGAIN" || code === "ENETUNREACH" || code === "EHOSTUNREACH" || code === "ECONNREFUSED";
 }
 async function fetchPokemonImage(speciesId, isShiny = false) {
   ensureCacheDir();
@@ -1709,11 +1755,14 @@ async function fetchPokemonImage(speciesId, isShiny = false) {
     } catch (_) {
     }
   }
+  if (process.env.POKECODE_OFFLINE === "1" || process.env.POKECODE_OFFLINE === "true") {
+    throw new Error("Offline mode enabled (POKECODE_OFFLINE)");
+  }
   const urls = getImageUrls(speciesId, isShiny);
   let lastErr = null;
   for (const url of urls) {
     try {
-      const buf = await httpGetBuffer(url, 5500);
+      const buf = await httpGetBuffer(url, 3200);
       const img = decodePng(buf);
       try {
         fs2.writeFileSync(cachePath, buf);
@@ -1722,6 +1771,7 @@ async function fetchPokemonImage(speciesId, isShiny = false) {
       return img;
     } catch (err) {
       lastErr = err;
+      if (isNetworkDownError(err)) break;
     }
   }
   throw lastErr instanceof Error ? lastErr : new Error(`Failed to download Pok\xE9mon #${speciesId}`);
@@ -1963,7 +2013,11 @@ var ANSI_SPRITES = {
   ]
 };
 function getSprite(speciesId) {
-  return ANSI_SPRITES[speciesId] || ANSI_SPRITES[25];
+  const lines = ANSI_SPRITES[speciesId] || ANSI_SPRITES[25];
+  if (detectColorMode() === "none") {
+    return lines.map((l) => l.replace(/\x1b\[[0-9;]*m/g, ""));
+  }
+  return lines;
 }
 async function getAsciiSpriteAsync(speciesId, options = {}) {
   try {
@@ -2148,10 +2202,19 @@ var WordTracker = class {
   }
   async renderSpawnBanner(encounter, caught, extraMsg = "") {
     const { pokemon, species } = encounter;
-    const shiny = pokemon.isShiny ? ` ${C.yellow}${C.bold}[SHINY]${C.reset}` : "";
     const primaryType = species.types[0] || "Normal";
     const borderRgb = pokemon.isShiny ? [250, 214, 78] : TYPE_RGB[primaryType] || [229, 192, 123];
-    const border = rgbFg(borderRgb);
+    const colorMode = detectColorMode();
+    const border = colorMode === "none" ? "" : colorMode === "256" ? "\x1B[38;5;220m" : rgbFg(borderRgb);
+    const dim = colorMode === "none" ? "" : C.dim;
+    const bold = colorMode === "none" ? "" : C.bold;
+    const reset = colorMode === "none" ? "" : C.reset;
+    const white = colorMode === "none" ? "" : C.white;
+    const cyan = colorMode === "none" ? "" : C.cyan;
+    const yellow = colorMode === "none" ? "" : C.yellow;
+    const green = colorMode === "none" ? "" : C.green;
+    const red = colorMode === "none" ? "" : C.red;
+    const shinyTag = pokemon.isShiny ? ` ${yellow}${bold}[SHINY]${reset}` : "";
     const termCols = process.stdout.columns || 84;
     const innerBoxW = Math.min(80, Math.max(52, termCols - 4));
     const artInnerW = Math.min(68, innerBoxW - 8);
@@ -2173,40 +2236,58 @@ var WordTracker = class {
     const padLine = (content) => {
       const vis = visibleLength(content);
       const pad = Math.max(0, boxW - vis);
-      return `${border}\u2551${C.reset}${content}${" ".repeat(pad)}${border}\u2551${C.reset}`;
+      return `${border}\u2551${reset}${content}${" ".repeat(pad)}${border}\u2551${reset}`;
     };
     const centerLine = (content) => {
       const vis = visibleLength(content);
       const leftPad = Math.max(0, Math.floor((boxW - vis) / 2));
       const rightPad = Math.max(0, boxW - vis - leftPad);
-      return `${border}\u2551${C.reset}${" ".repeat(leftPad)}${content}${" ".repeat(rightPad)}${border}\u2551${C.reset}`;
+      return `${border}\u2551${reset}${" ".repeat(leftPad)}${content}${" ".repeat(rightPad)}${border}\u2551${reset}`;
     };
-    const typeBadges = species.types.map((t) => `${rgbFg(TYPE_RGB[t] || [220, 220, 220])}${C.bold}${t}${C.reset}`).join(`${C.dim}/${C.reset}`);
+    const typeBadges = species.types.map((t) => {
+      if (colorMode === "none") return t;
+      const c = colorMode === "256" ? cyan : rgbFg(TYPE_RGB[t] || [220, 220, 220]);
+      return `${c}${bold}${t}${reset}`;
+    }).join(`${dim}/${reset}`);
     console.log("");
-    console.log(`${border}\u2554${hr}\u2557${C.reset}`);
-    console.log(padLine(`  ${C.bold}${border}WILD POKEMON ENCOUNTER!${C.reset} ${C.dim}(8 Words Typed in Terminal)${C.reset}`));
-    console.log(`${border}\u2560${hr}\u2563${C.reset}`);
+    console.log(`${border}\u2554${hr}\u2557${reset}`);
+    console.log(padLine(`  ${bold}${border}WILD POKEMON ENCOUNTER!${reset} ${dim}(8 Words Typed in Terminal)${reset}`));
+    console.log(`${border}\u2560${hr}\u2563${reset}`);
     for (const line of spriteLines) {
       console.log(centerLine(line));
     }
-    console.log(`${border}\u2560${hr}\u2563${C.reset}`);
-    console.log(padLine(`  ${C.bold}${C.white}#${String(species.id).padStart(3, "0")} ${species.name}${C.reset}${shiny}  ${C.cyan}Lv.${pokemon.level}${C.reset}  ${C.dim}|${C.reset}  ${typeBadges}  ${C.dim}|${C.reset}  ${species.rarity}`));
-    console.log(padLine(`  ${C.dim}HP:${C.reset} ${pokemon.stats.hp}/${pokemon.stats.maxHp}  ${C.dim}|${C.reset}  ${C.dim}Words:${C.reset} ${C.yellow}${this.session.totalWords}${C.reset}  ${C.dim}|${C.reset}  ${C.dim}Spawns:${C.reset} ${C.green}${this.session.totalSpawns}${C.reset}`));
+    console.log(`${border}\u2560${hr}\u2563${reset}`);
+    console.log(padLine(`  ${bold}${white}#${String(species.id).padStart(3, "0")} ${species.name}${reset}${shinyTag}  ${cyan}Lv.${pokemon.level}${reset}  ${dim}|${reset}  ${typeBadges}  ${dim}|${reset}  ${species.rarity}`));
+    console.log(padLine(`  ${dim}HP:${reset} ${pokemon.stats.hp}/${pokemon.stats.maxHp}  ${dim}|${reset}  ${dim}Words:${reset} ${yellow}${this.session.totalWords}${reset}  ${dim}|${reset}  ${dim}Spawns:${reset} ${green}${this.session.totalSpawns}${reset}`));
     console.log(padLine(
-      caught ? `  ${C.red}[PB]${C.reset} ${C.bold}Threw Poke Ball...${C.reset} ${C.green}${C.bold}Gotcha! ${species.name} was caught!${C.reset}` : `  ${C.red}[PB]${C.reset} ${C.dim}Threw Poke Ball... Oh no! ${species.name} escaped!${C.reset}`
+      caught ? `  ${red}[PB]${reset} ${bold}Threw Poke Ball...${reset} ${green}${bold}Gotcha! ${species.name} was caught!${reset}` : `  ${red}[PB]${reset} ${dim}Threw Poke Ball... Oh no! ${species.name} escaped!${reset}`
     ));
     if (extraMsg) {
-      console.log(padLine(`  ${C.cyan}${C.bold}${extraMsg}${C.reset}`));
+      console.log(padLine(`  ${cyan}${bold}${extraMsg}${reset}`));
     }
-    console.log(`${border}\u255A${hr}\u255D${C.reset}
+    console.log(`${border}\u255A${hr}\u255D${reset}
 `);
   }
   sendDesktopNotification(pokemonName, level, isShiny, caught = true) {
     const title = `VS POKECODE: Wild ${pokemonName}!`;
     const shinyStr = isShiny ? " [Shiny]" : "";
     const body = caught ? `A wild Lv.${level} ${pokemonName}${shinyStr} appeared and was caught in your Poke Ball!` : `A wild Lv.${level} ${pokemonName}${shinyStr} appeared, but fled!`;
-    (0, import_child_process.exec)(`notify-send -t 3000 "${title}" "${body}" 2>/dev/null`, () => {
-    });
+    try {
+      if (process.platform === "linux" && (process.env.DISPLAY || process.env.WAYLAND_DISPLAY)) {
+        const child = (0, import_child_process.execFile)("notify-send", ["-t", "3000", title, body], () => {
+        });
+        child.on("error", () => {
+        });
+      } else if (process.platform === "darwin") {
+        const safeTitle = title.replace(/"/g, '\\"');
+        const safeBody = body.replace(/"/g, '\\"');
+        const child = (0, import_child_process.execFile)("osascript", ["-e", `display notification "${safeBody}" with title "${safeTitle}"`], () => {
+        });
+        child.on("error", () => {
+        });
+      }
+    } catch (_) {
+    }
   }
 };
 
@@ -2216,48 +2297,141 @@ var path4 = __toESM(require("path"));
 var os4 = __toESM(require("os"));
 var PluginInstaller = class {
   pokeDir;
-  pluginFile;
+  bashPluginFile;
+  zshPluginFile;
+  fishPluginFile;
   bashrcFile;
+  zshrcFile;
   constructor() {
-    this.pokeDir = path4.join(os4.homedir(), ".pokecode");
-    this.pluginFile = path4.join(this.pokeDir, "pokecode.plugin.bash");
-    this.bashrcFile = path4.join(os4.homedir(), ".bashrc");
+    const home = os4.homedir();
+    this.pokeDir = path4.join(home, ".pokecode");
+    this.bashPluginFile = path4.join(this.pokeDir, "pokecode.plugin.bash");
+    this.zshPluginFile = path4.join(this.pokeDir, "pokecode.plugin.zsh");
+    this.fishPluginFile = path4.join(home, ".config", "fish", "conf.d", "pokecode.fish");
+    this.bashrcFile = path4.join(home, ".bashrc");
+    this.zshrcFile = path4.join(home, ".zshrc");
     if (!fs4.existsSync(this.pokeDir)) {
       fs4.mkdirSync(this.pokeDir, { recursive: true });
     }
   }
   generatePluginScript() {
-    const scriptContent = `# VS POKECODE Shell Plugin
-# Spawns wild Pok\xE9mon directly in your terminal every 8 words typed!
+    const bashContent = `# VS POKECODE Shell Plugin (bash)
+# Spawns wild Pokemon directly in your terminal every 8 words typed!
+
+# Ensure user-local bin is on PATH for zero-sudo installs
+case ":$PATH:" in
+  *":$HOME/.local/bin:"*) ;;
+  *) [ -d "$HOME/.local/bin" ] && export PATH="$HOME/.local/bin:$PATH" ;;
+esac
+
+# Snapshot latest history entry on load so opening a new terminal does not double-count
+if [ -z "\${_POKECODE_INIT:-}" ]; then
+  _POKECODE_INIT=1
+  _POKECODE_PREV_CMD=$(HISTTIMEFORMAT= history 1 2>/dev/null | sed 's/^[ ]*[0-9]*[ ]*//')
+fi
 
 _pokecode_prompt_hook() {
+  local _pk_exit=$?
   local last_cmd
   last_cmd=$(HISTTIMEFORMAT= history 1 2>/dev/null | sed 's/^[ ]*[0-9]*[ ]*//')
 
-  if [ -n "$last_cmd" ] && [ "$last_cmd" != "$_POKECODE_PREV_CMD" ]; then
+  if [ -n "$last_cmd" ] && [ "$last_cmd" != "\${_POKECODE_PREV_CMD:-}" ]; then
     _POKECODE_PREV_CMD="$last_cmd"
-    pokecode hook "$last_cmd"
+    if command -v pokecode >/dev/null 2>&1; then
+      pokecode hook "$last_cmd" || true
+    fi
   fi
+  return $_pk_exit
 }
 
-if [[ "$PROMPT_COMMAND" != *"_pokecode_prompt_hook"* ]]; then
-  if [ -z "$PROMPT_COMMAND" ]; then
-    PROMPT_COMMAND="_pokecode_prompt_hook"
-  else
-    PROMPT_COMMAND="_pokecode_prompt_hook; $PROMPT_COMMAND"
+if [ -n "\${BASH_VERSION:-}" ]; then
+  # Support both string and array PROMPT_COMMAND (bash 5.1+)
+  if declare -p PROMPT_COMMAND 2>/dev/null | grep -q 'declare -a'; then
+    _pk_found=0
+    for _pk_entry in "\${PROMPT_COMMAND[@]}"; do
+      [ "$_pk_entry" = "_pokecode_prompt_hook" ] && _pk_found=1
+    done
+    [ "$_pk_found" -eq 0 ] && PROMPT_COMMAND=("_pokecode_prompt_hook" "\${PROMPT_COMMAND[@]}")
+    unset _pk_found _pk_entry
+  elif [[ "\${PROMPT_COMMAND:-}" != *"_pokecode_prompt_hook"* ]]; then
+    if [ -z "\${PROMPT_COMMAND:-}" ]; then
+      PROMPT_COMMAND="_pokecode_prompt_hook"
+    else
+      PROMPT_COMMAND="_pokecode_prompt_hook; $PROMPT_COMMAND"
+    fi
   fi
 fi
 `;
-    fs4.writeFileSync(this.pluginFile, scriptContent, "utf-8");
+    fs4.writeFileSync(this.bashPluginFile, bashContent, "utf-8");
+  }
+  generateZshPluginScript() {
+    const zshContent = `# VS POKECODE Shell Plugin (zsh)
+# Spawns wild Pokemon directly in your terminal every 8 words typed!
+
+case ":$PATH:" in
+  *":$HOME/.local/bin:"*) ;;
+  *) [ -d "$HOME/.local/bin" ] && export PATH="$HOME/.local/bin:$PATH" ;;
+esac
+
+_pokecode_precmd() {
+  local _pk_exit=$?
+  if [ -n "\${_POKECODE_PENDING_CMD:-}" ]; then
+    local _pk_cmd="$_POKECODE_PENDING_CMD"
+    unset _POKECODE_PENDING_CMD
+    if command -v pokecode >/dev/null 2>&1; then
+      pokecode hook "$_pk_cmd" || true
+    fi
+  fi
+  return $_pk_exit
+}
+
+_pokecode_preexec() {
+  _POKECODE_PENDING_CMD="$1"
+}
+
+autoload -Uz add-zsh-hook 2>/dev/null && {
+  add-zsh-hook preexec _pokecode_preexec
+  add-zsh-hook precmd _pokecode_precmd
+}
+`;
+    fs4.writeFileSync(this.zshPluginFile, zshContent, "utf-8");
+  }
+  generateFishPluginScript() {
+    const fishDir = path4.dirname(this.fishPluginFile);
+    if (!fs4.existsSync(fishDir)) {
+      fs4.mkdirSync(fishDir, { recursive: true });
+    }
+    const fishContent = `# VS POKECODE Shell Plugin (fish)
+# Spawns wild Pokemon directly in your terminal every 8 words typed!
+
+if test -d "$HOME/.local/bin"; and not contains "$HOME/.local/bin" $PATH
+  set -gx PATH "$HOME/.local/bin" $PATH
+end
+
+function _pokecode_postexec --on-event fish_postexec
+  set -l _pk_exit $status
+  set -l cmd "$argv"
+  if test -n "$cmd"; and command -q pokecode
+    pokecode hook "$cmd"; or true
+  end
+  return $_pk_exit
+end
+`;
+    fs4.writeFileSync(this.fishPluginFile, fishContent, "utf-8");
   }
   installToBashrc() {
     this.generatePluginScript();
+    const userShell = (process.env.SHELL || "").toLowerCase();
     if (!fs4.existsSync(this.bashrcFile)) {
-      return false;
+      if (userShell.includes("bash")) {
+        fs4.writeFileSync(this.bashrcFile, "", "utf-8");
+      } else {
+        return false;
+      }
     }
     const bashrc = fs4.readFileSync(this.bashrcFile, "utf-8");
     const sourceLine = `
-# VS POKECODE Terminal Plugin (spawns wild Pok\xE9mon every 8 words)
+# VS POKECODE Terminal Plugin (spawns wild Pokemon every 8 words)
 [ -f "$HOME/.pokecode/pokecode.plugin.bash" ] && source "$HOME/.pokecode/pokecode.plugin.bash"
 `;
     if (!bashrc.includes("pokecode.plugin.bash")) {
@@ -2266,11 +2440,99 @@ fi
     }
     return false;
   }
+  installToZshrc() {
+    this.generateZshPluginScript();
+    const userShell = (process.env.SHELL || "").toLowerCase();
+    if (!fs4.existsSync(this.zshrcFile)) {
+      if (userShell.includes("zsh")) {
+        fs4.writeFileSync(this.zshrcFile, "", "utf-8");
+      } else {
+        return false;
+      }
+    }
+    const zshrc = fs4.readFileSync(this.zshrcFile, "utf-8");
+    const sourceLine = `
+# VS POKECODE Terminal Plugin (spawns wild Pokemon every 8 words)
+[ -f "$HOME/.pokecode/pokecode.plugin.zsh" ] && source "$HOME/.pokecode/pokecode.plugin.zsh"
+`;
+    if (!zshrc.includes("pokecode.plugin.zsh")) {
+      fs4.appendFileSync(this.zshrcFile, sourceLine, "utf-8");
+      return true;
+    }
+    return false;
+  }
+  installToFish() {
+    const userShell = (process.env.SHELL || "").toLowerCase();
+    const fishConfigDir = path4.join(os4.homedir(), ".config", "fish");
+    if (!fs4.existsSync(fishConfigDir) && !userShell.includes("fish")) {
+      return false;
+    }
+    this.generateFishPluginScript();
+    return true;
+  }
+  /**
+   * Auto-install hooks for all detected shells (bash, zsh, fish), or a specific shell.
+   */
+  installAll(target = "auto") {
+    const installed = [];
+    const skipped = [];
+    const pluginFiles = [];
+    const userShell = (process.env.SHELL || "").toLowerCase();
+    const tryBash = target === "bash" || target === "auto" && (fs4.existsSync(this.bashrcFile) || userShell.includes("bash"));
+    const tryZsh = target === "zsh" || target === "auto" && (fs4.existsSync(this.zshrcFile) || userShell.includes("zsh"));
+    const tryFish = target === "fish" || target === "auto" && (fs4.existsSync(path4.join(os4.homedir(), ".config", "fish")) || userShell.includes("fish"));
+    if (tryBash) {
+      if (target === "bash" && !fs4.existsSync(this.bashrcFile)) {
+        fs4.writeFileSync(this.bashrcFile, "", "utf-8");
+      }
+      this.installToBashrc();
+      installed.push("bash");
+      pluginFiles.push(this.bashPluginFile);
+    } else {
+      skipped.push("bash");
+    }
+    if (tryZsh) {
+      if (target === "zsh" && !fs4.existsSync(this.zshrcFile)) {
+        fs4.writeFileSync(this.zshrcFile, "", "utf-8");
+      }
+      this.installToZshrc();
+      installed.push("zsh");
+      pluginFiles.push(this.zshPluginFile);
+    } else {
+      skipped.push("zsh");
+    }
+    if (tryFish) {
+      this.generateFishPluginScript();
+      installed.push("fish");
+      pluginFiles.push(this.fishPluginFile);
+    } else {
+      skipped.push("fish");
+    }
+    return { installed, skipped, pluginFiles };
+  }
   uninstallFromBashrc() {
-    if (!fs4.existsSync(this.bashrcFile)) return;
-    let bashrc = fs4.readFileSync(this.bashrcFile, "utf-8");
-    bashrc = bashrc.replace(/\n# VS POKECODE Terminal Plugin[\s\S]*?pokecode\.plugin\.bash"/g, "");
-    fs4.writeFileSync(this.bashrcFile, bashrc, "utf-8");
+    if (fs4.existsSync(this.bashrcFile)) {
+      let bashrc = fs4.readFileSync(this.bashrcFile, "utf-8");
+      bashrc = bashrc.replace(/\n?# VS POKECODE Terminal Plugin[^\n]*\n[^\n]*pokecode\.plugin\.bash"[^\n]*\n?/g, "\n");
+      fs4.writeFileSync(this.bashrcFile, bashrc, "utf-8");
+    }
+    if (fs4.existsSync(this.zshrcFile)) {
+      let zshrc = fs4.readFileSync(this.zshrcFile, "utf-8");
+      zshrc = zshrc.replace(/\n?# VS POKECODE Terminal Plugin[^\n]*\n[^\n]*pokecode\.plugin\.zsh"[^\n]*\n?/g, "\n");
+      fs4.writeFileSync(this.zshrcFile, zshrc, "utf-8");
+    }
+    if (fs4.existsSync(this.fishPluginFile)) {
+      try {
+        fs4.unlinkSync(this.fishPluginFile);
+      } catch (_) {
+      }
+    }
+  }
+  getStatus() {
+    const hasBash = fs4.existsSync(this.bashrcFile) && fs4.readFileSync(this.bashrcFile, "utf-8").includes("pokecode.plugin.bash");
+    const hasZsh = fs4.existsSync(this.zshrcFile) && fs4.readFileSync(this.zshrcFile, "utf-8").includes("pokecode.plugin.zsh");
+    const hasFish = fs4.existsSync(this.fishPluginFile);
+    return { bash: hasBash, zsh: hasZsh, fish: hasFish };
   }
 };
 
@@ -2330,6 +2592,10 @@ ${C2.yellow}Trainer session paused! Your progress is saved.${C2.reset}
 
 // src/terminal/cli.ts
 var import_child_process2 = require("child_process");
+var path5 = __toESM(require("path"));
+var http2 = __toESM(require("http"));
+var fs5 = __toESM(require("fs"));
+var os5 = __toESM(require("os"));
 var C3 = {
   reset: "\x1B[0m",
   bold: "\x1B[1m",
@@ -2349,19 +2615,21 @@ ${C3.white}${C3.bold}\u2588\u2588\u2551   \u2588\u2588\u2551\u2588\u2588\u2588\u
 ${C3.white}${C3.bold}\u255A\u2588\u2588\u2557 \u2588\u2588\u2554\u255D\u255A\u2550\u2550\u2550\u2550\u2588\u2588\u2551    ${C3.yellow}\u2588\u2588\u2554\u2550\u2550\u2550\u255D \u2588\u2588\u2551   \u2588\u2588\u2551\u2588\u2588\u2554\u2550\u2588\u2588\u2557 \u2588\u2588\u2554\u2550\u2550\u255D  \u2588\u2588\u2551     \u2588\u2588\u2551   \u2588\u2588\u2551\u2588\u2588\u2551  \u2588\u2588\u2551\u2588\u2588\u2554\u2550\u2550\u255D  
 ${C3.cyan}${C3.bold} \u255A\u2588\u2588\u2588\u2588\u2554\u255D \u2588\u2588\u2588\u2588\u2588\u2588\u2588\u2551    ${C3.yellow}\u2588\u2588\u2551     \u255A\u2588\u2588\u2588\u2588\u2588\u2588\u2554\u255D\u2588\u2588\u2551  \u2588\u2588\u2557\u2588\u2588\u2588\u2588\u2588\u2588\u2588\u2557\u255A\u2588\u2588\u2588\u2588\u2588\u2588\u2557\u255A\u2588\u2588\u2588\u2588\u2588\u2588\u2554\u255D\u2588\u2588\u2588\u2588\u2588\u2588\u2554\u255D\u2588\u2588\u2588\u2588\u2588\u2588\u2588\u2557
 ${C3.cyan}${C3.bold}  \u255A\u2550\u2550\u2550\u255D  \u255A\u2550\u2550\u2550\u2550\u2550\u2550\u255D    ${C3.yellow}\u255A\u2550\u255D      \u255A\u2550\u2550\u2550\u2550\u2550\u255D \u255A\u2550\u255D  \u255A\u2550\u255D\u255A\u2550\u2550\u2550\u2550\u2550\u2550\u255D \u255A\u2550\u2550\u2550\u2550\u2550\u255D \u255A\u2550\u2550\u2550\u2550\u2550\u255D \u255A\u2550\u2550\u2550\u2550\u2550\u255D \u255A\u2550\u2550\u2550\u2550\u2550\u2550\u255D${C3.reset}
-                                                                  ${C3.dim}v0.2.0${C3.reset}
+                                                                  ${C3.dim}v0.2.1${C3.reset}
 `;
 function showHelp() {
   console.log(BANNER);
   console.log(`${C3.bold}TERMINAL PLUGIN & COMPANION:${C3.reset}`);
-  console.log(`  ${C3.green}pokecode on${C3.reset}             Enable shell plugin in ~/.bashrc (spawns every 8 words!)`);
-  console.log(`  ${C3.green}pokecode off${C3.reset}            Disable shell plugin in ~/.bashrc`);
+  console.log(`  ${C3.green}pokecode on${C3.reset}             Enable shell plugin for bash, zsh, and/or fish (spawns every 8 words!)`);
+  console.log(`                           ${C3.dim}Optional: --shell=auto|bash|zsh|fish${C3.reset}`);
+  console.log(`  ${C3.green}pokecode off${C3.reset}            Disable shell plugin across bash, zsh, and fish`);
   console.log(`  ${C3.green}pokecode watch${C3.reset}          Interactive typing mode (spawns every 8 words in console)`);
   console.log(`  ${C3.green}pokecode spawn${C3.reset}          Summon a wild Pok\xE9mon encounter immediately`);
   console.log(`  ${C3.green}pokecode ascii <name|id>${C3.reset} Render any Pok\xE9mon (1-1025+) as real-time ASCII art`);
   console.log(`                           ${C3.dim}Flags: --shiny, --style=depth|color|mono, --width=N, --no-bg, --no-glow, --no-edges${C3.reset}`);
   console.log(`  ${C3.green}pokecode stats${C3.reset}          View your live Pok\xE9mon trainer card & keystrokes`);
   console.log(`  ${C3.green}pokecode dex${C3.reset}            Display your Pok\xE9dex discoveries & caught Pok\xE9mon`);
+  console.log(`  ${C3.green}pokecode doctor${C3.reset}         Check Node, shell hooks, cache, colors, and VS Code setup`);
   console.log(`  ${C3.green}pokecode web${C3.reset}            Launch the browser visual preview`);
   console.log(`  ${C3.green}pokecode code [dir]${C3.reset}     Launch VS Code with PokeCode ready
 `);
@@ -2455,6 +2723,71 @@ async function showAsciiPreview(rawArgs) {
     process.exitCode = 1;
   }
 }
+function startWebPreview() {
+  const port = Number(process.env.PORT) || 3e3;
+  const root = path5.join(__dirname, "..");
+  const mimeTypes = {
+    ".html": "text/html",
+    ".css": "text/css",
+    ".js": "application/javascript",
+    ".json": "application/json",
+    ".png": "image/png",
+    ".gif": "image/gif",
+    ".svg": "image/svg+xml"
+  };
+  const server = http2.createServer((req, res) => {
+    const reqUrl = (req.url || "/").split("?")[0];
+    const relPath = reqUrl === "/" || reqUrl === "/index.html" ? "media/preview.html" : reqUrl.replace(/^\/+/, "");
+    const filePath = path5.resolve(root, relPath);
+    if (!filePath.startsWith(root) || !fs5.existsSync(filePath) || fs5.statSync(filePath).isDirectory()) {
+      res.writeHead(404, { "Content-Type": "text/plain" });
+      res.end("404 Not Found");
+      return;
+    }
+    const ext = path5.extname(filePath).toLowerCase();
+    res.writeHead(200, { "Content-Type": mimeTypes[ext] || "application/octet-stream" });
+    fs5.createReadStream(filePath).pipe(res);
+  });
+  server.on("error", (err) => {
+    console.error(`${C3.red}Failed to start preview server on port ${port}: ${err?.message || err}${C3.reset}`);
+    process.exitCode = 1;
+  });
+  server.listen(port, () => {
+    console.log(`
+${C3.green}${C3.bold}VS POKECODE Browser Preview is LIVE!${C3.reset}`);
+    console.log(`Open ${C3.cyan}http://localhost:${port}${C3.reset} in your browser. Press Ctrl+C to stop.
+`);
+  });
+}
+function showDoctor(installer) {
+  const pokeDir = path5.join(os5.homedir(), ".pokecode");
+  const cacheDir = path5.join(pokeDir, "cache", "images");
+  const cachedCount = fs5.existsSync(cacheDir) ? fs5.readdirSync(cacheDir).filter((f) => f.endsWith(".png")).length : 0;
+  const hooks = installer.getStatus();
+  const colorMode = detectColorMode();
+  const pathDirs = (process.env.PATH || "").split(path5.delimiter);
+  const localBin = path5.join(os5.homedir(), ".local", "bin");
+  const localBinOnPath = pathDirs.includes(localBin);
+  const nodeMajor = parseInt(process.versions.node.split(".")[0], 10);
+  let dataWritable = false;
+  try {
+    fs5.mkdirSync(pokeDir, { recursive: true });
+    fs5.accessSync(pokeDir, fs5.constants.W_OK);
+    dataWritable = true;
+  } catch (_) {
+  }
+  console.log(`
+${C3.bold}${C3.cyan}VS POKECODE DOCTOR${C3.reset}`);
+  console.log(`  Platform:        ${process.platform} (${process.arch})`);
+  console.log(`  Node.js:         v${process.versions.node} ${nodeMajor >= 18 ? `${C3.green}[OK]${C3.reset}` : `${C3.red}[Need >=18]${C3.reset}`}`);
+  console.log(`  Color Mode:      ${colorMode} (TERM=${process.env.TERM || "unset"}, COLORTERM=${process.env.COLORTERM || "unset"})`);
+  console.log(`  Data Directory:  ${pokeDir} ${dataWritable ? `${C3.green}[Writable]${C3.reset}` : `${C3.red}[Not writable]${C3.reset}`}`);
+  console.log(`  Image Cache:     ${cachedCount} PNG(s) cached in ${cacheDir}`);
+  console.log(`  Shell Hooks:     bash=${hooks.bash ? `${C3.green}on${C3.reset}` : `${C3.dim}off${C3.reset}`}  zsh=${hooks.zsh ? `${C3.green}on${C3.reset}` : `${C3.dim}off${C3.reset}`}  fish=${hooks.fish ? `${C3.green}on${C3.reset}` : `${C3.dim}off${C3.reset}`}`);
+  console.log(`  ~/.local/bin:    ${localBinOnPath ? `${C3.green}[In PATH]${C3.reset}` : `${C3.yellow}[Not in PATH]${C3.reset}`}`);
+  console.log(`  Offline Mode:    ${process.env.POKECODE_OFFLINE === "1" ? "enabled" : "disabled"}
+`);
+}
 async function main() {
   const args = process.argv.slice(2);
   const command = args[0] || "watch";
@@ -2463,20 +2796,35 @@ async function main() {
   switch (command) {
     case "on":
     case "enable":
-    case "install":
-      installer.installToBashrc();
+    case "install": {
+      const shellFlag = args.find((a) => a.startsWith("--shell="));
+      const rawTarget = shellFlag ? shellFlag.split("=")[1].toLowerCase() : "auto";
+      const target = rawTarget === "bash" || rawTarget === "zsh" || rawTarget === "fish" ? rawTarget : "auto";
+      const res = installer.installAll(target);
       tracker.setEnabled(true);
       console.log(`${C3.green}${C3.bold}VS POKECODE Terminal Plugin Enabled!${C3.reset}`);
-      console.log(`A wild Pokemon will now spawn directly in your terminal every 8 words typed!`);
-      console.log(`${C3.dim}Tip: Run 'source ~/.bashrc' or open a new terminal window to activate.${C3.reset}
+      if (res.installed.length > 0) {
+        console.log(`Installed shell hooks for: ${C3.cyan}${res.installed.join(", ")}${C3.reset}`);
+        console.log(`A wild Pokemon will now spawn directly in your terminal every 8 words typed!`);
+        const hints = [];
+        if (res.installed.includes("bash")) hints.push("source ~/.bashrc");
+        if (res.installed.includes("zsh")) hints.push("source ~/.zshrc");
+        if (res.installed.includes("fish")) hints.push("exec fish");
+        console.log(`${C3.dim}Tip: Run ${hints.join(" or ")} (or open a new terminal window) to activate.${C3.reset}
 `);
+      } else {
+        console.log(`${C3.yellow}No supported shell config detected (bash/zsh/fish).${C3.reset}`);
+        console.log(`${C3.dim}Tip: Pass --shell=bash, --shell=zsh, or --shell=fish explicitly.${C3.reset}
+`);
+      }
       break;
+    }
     case "off":
     case "disable":
     case "uninstall":
       installer.uninstallFromBashrc();
       tracker.setEnabled(false);
-      console.log(`${C3.yellow}VS POKECODE Terminal Plugin Disabled.${C3.reset}
+      console.log(`${C3.yellow}VS POKECODE Terminal Plugin Disabled (bash, zsh, fish).${C3.reset}
 `);
       break;
     case "hook": {
@@ -2490,6 +2838,14 @@ async function main() {
     case "ascii":
     case "art":
       await showAsciiPreview(args.slice(1));
+      break;
+    case "doctor":
+    case "status":
+      showDoctor(installer);
+      break;
+    case "web":
+    case "preview":
+      startWebPreview();
       break;
     case "watch":
     case "live":
@@ -2506,7 +2862,13 @@ async function main() {
     case "vs": {
       const dir = args[1] || ".";
       console.log(`${C3.green}Opening VS Code with VS POKECODE in ${dir}...${C3.reset}`);
-      (0, import_child_process2.spawn)("code", [dir], { stdio: "inherit", detached: true });
+      const child = (0, import_child_process2.spawn)("code", [dir], { stdio: "inherit", detached: true });
+      child.on("error", () => {
+        console.error(`${C3.red}Could not launch VS Code ("code" command not found in PATH).${C3.reset}`);
+        console.error(`${C3.dim}Install VS Code or enable "Shell Command: Install 'code' command in PATH".${C3.reset}`);
+        process.exitCode = 1;
+      });
+      child.unref();
       break;
     }
     case "help":

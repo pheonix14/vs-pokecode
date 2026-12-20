@@ -76,33 +76,57 @@ Player progress is managed by `PokeFileSystem` located at `~/.pokecode/`:
 
 ## Quick Start & Installation
 
-### Option 1: Terminal Shell Plugin (Spawns Every 8 Words)
-Enable the terminal plugin:
+Requires **Node.js >= 18**. No `sudo` or native build tools needed.
+
+### One-Line Install (Linux / macOS / WSL)
+Installs the `pokecode` CLI to `~/.local/bin`, enables shell hooks for detected `bash`, `zsh`, and `fish` shells, and installs the VS Code extension if `code` is available:
 ```bash
-pokecode on
-source ~/.bashrc
+curl -fsSL https://raw.githubusercontent.com/pheonix14/vs-pokecode/master/install.sh | bash
+```
+Optional flags:
+```bash
+curl -fsSL https://raw.githubusercontent.com/pheonix14/vs-pokecode/master/install.sh | bash -s -- --no-plugin --no-vscode
 ```
 
-Commands:
+### One-Line Install (Windows PowerShell)
+```powershell
+irm https://raw.githubusercontent.com/pheonix14/vs-pokecode/master/install.ps1 | iex
+```
+
+### Install via npm (Any Platform)
+```bash
+npm install -g https://github.com/pheonix14/vs-pokecode/archive/refs/heads/master.tar.gz
+pokecode on
+```
+
+### Terminal Commands
+* `pokecode on`: Enable shell plugin for `bash`, `zsh`, and/or `fish` (optional: `--shell=bash|zsh|fish`)
 * `pokecode watch`: Interactive typing console (spawns every 8 words)
 * `pokecode stats`: View trainer level, words typed, and companion stats
 * `pokecode dex`: View Pokedex discoveries
 * `pokecode spawn`: Manually summon a wild Pokemon
 * `pokecode ascii <name|id>`: Render any Pokemon (1-1025+) as real-time colorful ASCII art (`--shiny`, `--style=depth|color|mono`, `--width=N`, `--height=N`, `--no-bg`, `--no-glow`, `--no-edges`)
-* `pokecode off`: Disable shell plugin
+* `pokecode doctor`: Check Node.js, terminal color mode, shell hooks, cache, and PATH
+* `pokecode web`: Launch the browser preview on `http://localhost:3000`
+* `pokecode off`: Disable shell plugin across `bash`, `zsh`, and `fish`
 
-### Option 2: VS Code Extension
-Install the packaged extension:
+### VS Code Extension (Manual .vsix)
+Download `vs-pokecode-0.2.1.vsix` from the latest GitHub release and install:
+```bash
+code --install-extension vs-pokecode-0.2.1.vsix
+```
+Or build from source:
 ```bash
 npm run build
 npm run package
-code --install-extension vs-pokecode-0.2.0.vsix
+code --install-extension vs-pokecode-0.2.1.vsix
 ```
 
-### Option 3: Browser Live Preview
+### Browser Live Preview
 To test the visual HUD:
 ```bash
-npm run dev:preview
+pokecode web
+# or: npm run dev:preview
 ```
 Open `http://localhost:3000` in your web browser.
 

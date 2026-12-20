@@ -2,10 +2,11 @@
   "name": "vs-pokecode",
   "displayName": "VS POKECODE",
   "description": "Spawn, battle, catch, and evolve Pokémon in real-time as you type code in VS Code!",
-  "version": "0.2.0",
+  "version": "0.2.1",
   "publisher": "pokecode",
   "engines": {
-    "vscode": "^1.85.0"
+    "vscode": "^1.85.0",
+    "node": ">=18.0.0"
   },
   "categories": [
     "Other",
@@ -28,6 +29,14 @@
   "bin": {
     "pokecode": "./bin/pokecode.js"
   },
+  "files": [
+    "bin/pokecode.js",
+    "dist/extension.js",
+    "media/**",
+    "scripts/**",
+    "README.md",
+    "LICENSE"
+  ],
   "contributes": {
     "viewsContainers": {
       "activitybar": [
@@ -112,7 +121,11 @@
   },
   "repository": {
     "type": "git",
-    "url": "https://github.com/pokecode/vs-pokecode"
+    "url": "https://github.com/pheonix14/vs-pokecode.git"
+  },
+  "homepage": "https://github.com/pheonix14/vs-pokecode#readme",
+  "bugs": {
+    "url": "https://github.com/pheonix14/vs-pokecode/issues"
   },
   "scripts": {
     "build:ext": "esbuild ./src/extension.ts --bundle --outfile=dist/extension.js --external:vscode --format=cjs --platform=node",

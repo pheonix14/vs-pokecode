@@ -1,12 +1,12 @@
 import * as fs from 'fs';
 import * as path from 'path';
 import * as os from 'os';
-import { exec } from 'child_process';
+import { execFile } from 'child_process';
 import { SaveManager } from '../storage/save-manager';
 import { SpawnEngine } from '../core/spawn-engine';
 import { EvolutionEngine } from '../core/evolution-engine';
 import { getAsciiSpriteAsync } from './sprites';
-import { visibleLength } from './ascii-renderer';
+import { detectColorMode, visibleLength } from './ascii-renderer';
 
 const TYPE_RGB: Record<string, [number, number, number]> = {
   Normal: [190, 188, 168],
@@ -224,13 +224,26 @@ export class WordTracker {
 
   private async renderSpawnBanner(encounter: any, caught: boolean, extraMsg: string = ''): Promise<void> {
     const { pokemon, species } = encounter;
-    const shiny = pokemon.isShiny ? ` ${C.yellow}${C.bold}[SHINY]${C.reset}` : '';
 
     const primaryType = species.types[0] || 'Normal';
     const borderRgb: [number, number, number] = pokemon.isShiny
       ? [250, 214, 78]
       : (TYPE_RGB[primaryType] || [229, 192, 123]);
-    const border = rgbFg(borderRgb);
+    const colorMode = detectColorMode();
+    const border = colorMode === 'none'
+      ? ''
+      : colorMode === '256'
+      ? '\x1b[38;5;220m'
+      : rgbFg(borderRgb);
+    const dim = colorMode === 'none' ? '' : C.dim;
+    const bold = colorMode === 'none' ? '' : C.bold;
+    const reset = colorMode === 'none' ? '' : C.reset;
+    const white = colorMode === 'none' ? '' : C.white;
+    const cyan = colorMode === 'none' ? '' : C.cyan;
+    const yellow = colorMode === 'none' ? '' : C.yellow;
+    const green = colorMode === 'none' ? '' : C.green;
+    const red = colorMode === 'none' ? '' : C.red;
+    const shinyTag = pokemon.isShiny ? ` ${yellow}${bold}[SHINY]${reset}` : '';
 
     // Size the ASCII bitmap to fit comfortably inside the terminal without wrapping or clipping
     const termCols = process.stdout.columns || 84;
@@ -256,43 +269,47 @@ export class WordTracker {
     const padLine = (content: string): string => {
       const vis = visibleLength(content);
       const pad = Math.max(0, boxW - vis);
-      return `${border}║${C.reset}${content}${' '.repeat(pad)}${border}║${C.reset}`;
+      return `${border}║${reset}${content}${' '.repeat(pad)}${border}║${reset}`;
     };
 
     const centerLine = (content: string): string => {
       const vis = visibleLength(content);
       const leftPad = Math.max(0, Math.floor((boxW - vis) / 2));
       const rightPad = Math.max(0, boxW - vis - leftPad);
-      return `${border}║${C.reset}${' '.repeat(leftPad)}${content}${' '.repeat(rightPad)}${border}║${C.reset}`;
+      return `${border}║${reset}${' '.repeat(leftPad)}${content}${' '.repeat(rightPad)}${border}║${reset}`;
     };
 
     const typeBadges = species.types
-      .map((t: string) => `${rgbFg(TYPE_RGB[t] || [220, 220, 220])}${C.bold}${t}${C.reset}`)
-      .join(`${C.dim}/${C.reset}`);
+      .map((t: string) => {
+        if (colorMode === 'none') return t;
+        const c = colorMode === '256' ? cyan : rgbFg(TYPE_RGB[t] || [220, 220, 220]);
+        return `${c}${bold}${t}${reset}`;
+      })
+      .join(`${dim}/${reset}`);
 
     console.log('');
-    console.log(`${border}╔${hr}╗${C.reset}`);
-    console.log(padLine(`  ${C.bold}${border}WILD POKEMON ENCOUNTER!${C.reset} ${C.dim}(8 Words Typed in Terminal)${C.reset}`));
-    console.log(`${border}╠${hr}╣${C.reset}`);
+    console.log(`${border}╔${hr}╗${reset}`);
+    console.log(padLine(`  ${bold}${border}WILD POKEMON ENCOUNTER!${reset} ${dim}(8 Words Typed in Terminal)${reset}`));
+    console.log(`${border}╠${hr}╣${reset}`);
 
     for (const line of spriteLines) {
       console.log(centerLine(line));
     }
 
-    console.log(`${border}╠${hr}╣${C.reset}`);
-    console.log(padLine(`  ${C.bold}${C.white}#${String(species.id).padStart(3, '0')} ${species.name}${C.reset}${shiny}  ${C.cyan}Lv.${pokemon.level}${C.reset}  ${C.dim}|${C.reset}  ${typeBadges}  ${C.dim}|${C.reset}  ${species.rarity}`));
-    console.log(padLine(`  ${C.dim}HP:${C.reset} ${pokemon.stats.hp}/${pokemon.stats.maxHp}  ${C.dim}|${C.reset}  ${C.dim}Words:${C.reset} ${C.yellow}${this.session.totalWords}${C.reset}  ${C.dim}|${C.reset}  ${C.dim}Spawns:${C.reset} ${C.green}${this.session.totalSpawns}${C.reset}`));
+    console.log(`${border}╠${hr}╣${reset}`);
+    console.log(padLine(`  ${bold}${white}#${String(species.id).padStart(3, '0')} ${species.name}${reset}${shinyTag}  ${cyan}Lv.${pokemon.level}${reset}  ${dim}|${reset}  ${typeBadges}  ${dim}|${reset}  ${species.rarity}`));
+    console.log(padLine(`  ${dim}HP:${reset} ${pokemon.stats.hp}/${pokemon.stats.maxHp}  ${dim}|${reset}  ${dim}Words:${reset} ${yellow}${this.session.totalWords}${reset}  ${dim}|${reset}  ${dim}Spawns:${reset} ${green}${this.session.totalSpawns}${reset}`));
     console.log(padLine(
       caught
-        ? `  ${C.red}[PB]${C.reset} ${C.bold}Threw Poke Ball...${C.reset} ${C.green}${C.bold}Gotcha! ${species.name} was caught!${C.reset}`
-        : `  ${C.red}[PB]${C.reset} ${C.dim}Threw Poke Ball... Oh no! ${species.name} escaped!${C.reset}`
+        ? `  ${red}[PB]${reset} ${bold}Threw Poke Ball...${reset} ${green}${bold}Gotcha! ${species.name} was caught!${reset}`
+        : `  ${red}[PB]${reset} ${dim}Threw Poke Ball... Oh no! ${species.name} escaped!${reset}`
     ));
 
     if (extraMsg) {
-      console.log(padLine(`  ${C.cyan}${C.bold}${extraMsg}${C.reset}`));
+      console.log(padLine(`  ${cyan}${bold}${extraMsg}${reset}`));
     }
 
-    console.log(`${border}╚${hr}╝${C.reset}\n`);
+    console.log(`${border}╚${hr}╝${reset}\n`);
   }
 
   private sendDesktopNotification(pokemonName: string, level: number, isShiny: boolean, caught: boolean = true): void {
@@ -302,6 +319,18 @@ export class WordTracker {
       ? `A wild Lv.${level} ${pokemonName}${shinyStr} appeared and was caught in your Poke Ball!`
       : `A wild Lv.${level} ${pokemonName}${shinyStr} appeared, but fled!`;
 
-    exec(`notify-send -t 3000 "${title}" "${body}" 2>/dev/null`, () => {});
+    try {
+      if (process.platform === 'linux' && (process.env.DISPLAY || process.env.WAYLAND_DISPLAY)) {
+        const child = execFile('notify-send', ['-t', '3000', title, body], () => {});
+        child.on('error', () => {});
+      } else if (process.platform === 'darwin') {
+        const safeTitle = title.replace(/"/g, '\\"');
+        const safeBody = body.replace(/"/g, '\\"');
+        const child = execFile('osascript', ['-e', `display notification "${safeBody}" with title "${safeTitle}"`], () => {});
+        child.on('error', () => {});
+      }
+    } catch (_) {
+      // Silently ignore on headless/Windows environments
+    }
   }
 }
