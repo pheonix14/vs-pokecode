@@ -111,15 +111,15 @@ pokecode on
 * `pokecode off`: Disable shell plugin across `bash`, `zsh`, and `fish`
 
 ### VS Code Extension (Manual .vsix)
-Download `vs-pokecode-0.2.1.vsix` from the latest GitHub release and install:
+Download `vs-pokecode-0.2.2.vsix` from the latest GitHub release and install:
 ```bash
-code --install-extension vs-pokecode-0.2.1.vsix
+code --install-extension vs-pokecode-0.2.2.vsix
 ```
 Or build from source:
 ```bash
 npm run build
 npm run package
-code --install-extension vs-pokecode-0.2.1.vsix
+code --install-extension vs-pokecode-0.2.2.vsix
 ```
 
 ### Browser Live Preview

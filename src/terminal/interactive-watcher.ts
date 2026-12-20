@@ -30,30 +30,52 @@ export function startInteractiveWatcher(): void {
     prompt: `${C.green}pokecode > ${C.reset}`
   });
 
+  // Strictly serialize every line so async spawns never overlap each other or the prompt
+  let queue: Promise<void> = Promise.resolve();
+  let closing = false;
+  let exitRequested = false;
+
   rl.prompt();
 
-  rl.on('line', async (line: string) => {
+  rl.on('line', (line: string) => {
+    if (exitRequested) return;
+
     const trimmed = line.trim();
     if (trimmed.toLowerCase() === 'exit' || trimmed.toLowerCase() === 'quit') {
+      exitRequested = true;
+      closing = true;
       rl.close();
       return;
     }
 
-    if (trimmed.length > 0) {
-      const words = trimmed.split(/\s+/).filter(w => w.length > 0);
-      const session = tracker.getSession();
-      const currentWords = session.wordsTyped;
-      const target = session.targetWords || 8;
+    queue = queue.then(async () => {
+      if (trimmed.length > 0) {
+        const words = trimmed.split(/\s+/).filter(w => w.length > 0);
+        const session = tracker.getSession();
+        const currentWords = session.wordsTyped;
+        const target = session.targetWords || 8;
 
-      console.log(`${C.dim}Typed ${words.length} words. Progress: [${(currentWords + words.length) % target}/${target} words]${C.reset}`);
-      await tracker.processInput(line);
-    }
+        console.log(`${C.dim}Typed ${words.length} words. Progress: [${(currentWords + words.length) % target}/${target} words]${C.reset}`);
+        await tracker.processInput(line);
+      }
 
-    rl.prompt();
+      if (!closing) {
+        rl.prompt();
+      }
+    }).catch((err) => {
+      console.error(`${C.red}Error processing input: ${err?.message || err}${C.reset}`);
+      if (!closing) {
+        rl.prompt();
+      }
+    });
   });
 
   rl.on('close', () => {
-    console.log(`\n${C.yellow}Trainer session paused! Your progress is saved.${C.reset}\n`);
-    process.exit(0);
+    closing = true;
+    // Wait for any in-flight spawn to finish rendering before exiting
+    queue.finally(() => {
+      console.log(`\n${C.yellow}Trainer session paused! Your progress is saved.${C.reset}\n`);
+      process.exit(0);
+    });
   });
 }

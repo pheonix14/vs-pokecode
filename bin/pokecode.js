@@ -2065,20 +2065,51 @@ var C = {
 };
 var WordTracker = class {
   sessionFile;
+  spawnLockFile;
   session;
   saveManager;
   spawnEngine;
   evolutionEngine;
+  activeSpawn = false;
   constructor() {
     const pokeDir = path3.join(os3.homedir(), ".pokecode");
     if (!fs3.existsSync(pokeDir)) {
       fs3.mkdirSync(pokeDir, { recursive: true });
     }
     this.sessionFile = path3.join(pokeDir, "terminal_session.json");
+    this.spawnLockFile = path3.join(pokeDir, "spawn.lock");
     this.saveManager = new SaveManager();
     this.spawnEngine = new SpawnEngine();
     this.evolutionEngine = new EvolutionEngine();
     this.session = this.loadSession();
+  }
+  acquireSpawnLock(staleMs = 1e4) {
+    try {
+      const fd = fs3.openSync(this.spawnLockFile, "wx");
+      fs3.writeFileSync(fd, `${process.pid}:${Date.now()}`, "utf-8");
+      fs3.closeSync(fd);
+      return true;
+    } catch (err) {
+      if (err?.code === "EEXIST") {
+        try {
+          const stat = fs3.statSync(this.spawnLockFile);
+          if (Date.now() - stat.mtimeMs > staleMs) {
+            fs3.unlinkSync(this.spawnLockFile);
+            return this.acquireSpawnLock(staleMs);
+          }
+        } catch (_) {
+        }
+      }
+      return false;
+    }
+  }
+  releaseSpawnLock() {
+    try {
+      if (fs3.existsSync(this.spawnLockFile)) {
+        fs3.unlinkSync(this.spawnLockFile);
+      }
+    } catch (_) {
+    }
   }
   loadSession() {
     if (fs3.existsSync(this.sessionFile)) {
@@ -2098,26 +2129,37 @@ var WordTracker = class {
   }
   saveSession() {
     try {
-      fs3.writeFileSync(this.sessionFile, JSON.stringify(this.session, null, 2), "utf-8");
+      const tmp = `${this.sessionFile}.${process.pid}.${Date.now()}.tmp`;
+      fs3.writeFileSync(tmp, JSON.stringify(this.session, null, 2), "utf-8");
+      fs3.renameSync(tmp, this.sessionFile);
     } catch (_) {
+      try {
+        fs3.writeFileSync(this.sessionFile, JSON.stringify(this.session, null, 2), "utf-8");
+      } catch (__) {
+      }
     }
   }
   getSession() {
+    this.session = this.loadSession();
     return { ...this.session };
   }
   setEnabled(enabled) {
+    this.session = this.loadSession();
     this.session.enabled = enabled;
     this.saveSession();
   }
   setTargetWords(count) {
+    this.session = this.loadSession();
     this.session.targetWords = Math.max(1, count);
     this.saveSession();
   }
   /**
-   * Process a command or text string executed in terminal
+   * Process a command or text string executed in terminal.
+   * Always spawns at most ONE Pokemon per trigger and coordinates via an atomic lock file
+   * so concurrent hooks or watcher instances never double-spawn.
    */
   async processInput(text) {
-    if (!this.session.enabled || !text) return false;
+    if (!text) return false;
     const trimmed = text.trim();
     if (!trimmed || trimmed.startsWith("pokecode") || trimmed.startsWith("_pokecode")) {
       return false;
@@ -2125,23 +2167,42 @@ var WordTracker = class {
     const words = trimmed.split(/\s+/).filter((w) => w.length > 0);
     const wordCount = words.length;
     if (wordCount === 0) return false;
+    this.session = this.loadSession();
+    if (!this.session.enabled) return false;
     this.session.wordsTyped += wordCount;
     this.session.totalWords += wordCount;
     this.session.lastCommand = trimmed;
-    let spawned = false;
     if (this.session.wordsTyped >= this.session.targetWords) {
-      const spawnsToTrigger = Math.floor(this.session.wordsTyped / this.session.targetWords);
       this.session.wordsTyped = this.session.wordsTyped % this.session.targetWords;
-      this.session.totalSpawns += spawnsToTrigger;
-      this.saveSession();
-      for (let i = 0; i < Math.min(3, spawnsToTrigger); i++) {
-        await this.triggerTerminalSpawn();
-        spawned = true;
+      const now = Date.now();
+      const cooldownHit = typeof this.session.lastSpawnAt === "number" && now - this.session.lastSpawnAt < 1200;
+      if (this.activeSpawn || cooldownHit) {
+        this.saveSession();
+        return false;
       }
-      return spawned;
+      if (!this.acquireSpawnLock()) {
+        this.saveSession();
+        return false;
+      }
+      const locked = this.loadSession();
+      if (typeof locked.lastSpawnAt === "number" && Date.now() - locked.lastSpawnAt < 1200) {
+        this.releaseSpawnLock();
+        return false;
+      }
+      this.session.totalSpawns += 1;
+      this.session.lastSpawnAt = Date.now();
+      this.saveSession();
+      this.activeSpawn = true;
+      try {
+        await this.triggerTerminalSpawn();
+        return true;
+      } finally {
+        this.activeSpawn = false;
+        this.releaseSpawnLock();
+      }
     }
     this.saveSession();
-    return spawned;
+    return false;
   }
   /**
    * Spawns wild Pokémon directly into the terminal output
@@ -2565,28 +2626,46 @@ ${C2.bold}${C2.cyan}\u2554\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550
     output: process.stdout,
     prompt: `${C2.green}pokecode > ${C2.reset}`
   });
+  let queue = Promise.resolve();
+  let closing = false;
+  let exitRequested = false;
   rl.prompt();
-  rl.on("line", async (line) => {
+  rl.on("line", (line) => {
+    if (exitRequested) return;
     const trimmed = line.trim();
     if (trimmed.toLowerCase() === "exit" || trimmed.toLowerCase() === "quit") {
+      exitRequested = true;
+      closing = true;
       rl.close();
       return;
     }
-    if (trimmed.length > 0) {
-      const words = trimmed.split(/\s+/).filter((w) => w.length > 0);
-      const session = tracker.getSession();
-      const currentWords = session.wordsTyped;
-      const target = session.targetWords || 8;
-      console.log(`${C2.dim}Typed ${words.length} words. Progress: [${(currentWords + words.length) % target}/${target} words]${C2.reset}`);
-      await tracker.processInput(line);
-    }
-    rl.prompt();
+    queue = queue.then(async () => {
+      if (trimmed.length > 0) {
+        const words = trimmed.split(/\s+/).filter((w) => w.length > 0);
+        const session = tracker.getSession();
+        const currentWords = session.wordsTyped;
+        const target = session.targetWords || 8;
+        console.log(`${C2.dim}Typed ${words.length} words. Progress: [${(currentWords + words.length) % target}/${target} words]${C2.reset}`);
+        await tracker.processInput(line);
+      }
+      if (!closing) {
+        rl.prompt();
+      }
+    }).catch((err) => {
+      console.error(`${C2.red}Error processing input: ${err?.message || err}${C2.reset}`);
+      if (!closing) {
+        rl.prompt();
+      }
+    });
   });
   rl.on("close", () => {
-    console.log(`
+    closing = true;
+    queue.finally(() => {
+      console.log(`
 ${C2.yellow}Trainer session paused! Your progress is saved.${C2.reset}
 `);
-    process.exit(0);
+      process.exit(0);
+    });
   });
 }
 
@@ -2615,7 +2694,7 @@ ${C3.white}${C3.bold}\u2588\u2588\u2551   \u2588\u2588\u2551\u2588\u2588\u2588\u
 ${C3.white}${C3.bold}\u255A\u2588\u2588\u2557 \u2588\u2588\u2554\u255D\u255A\u2550\u2550\u2550\u2550\u2588\u2588\u2551    ${C3.yellow}\u2588\u2588\u2554\u2550\u2550\u2550\u255D \u2588\u2588\u2551   \u2588\u2588\u2551\u2588\u2588\u2554\u2550\u2588\u2588\u2557 \u2588\u2588\u2554\u2550\u2550\u255D  \u2588\u2588\u2551     \u2588\u2588\u2551   \u2588\u2588\u2551\u2588\u2588\u2551  \u2588\u2588\u2551\u2588\u2588\u2554\u2550\u2550\u255D  
 ${C3.cyan}${C3.bold} \u255A\u2588\u2588\u2588\u2588\u2554\u255D \u2588\u2588\u2588\u2588\u2588\u2588\u2588\u2551    ${C3.yellow}\u2588\u2588\u2551     \u255A\u2588\u2588\u2588\u2588\u2588\u2588\u2554\u255D\u2588\u2588\u2551  \u2588\u2588\u2557\u2588\u2588\u2588\u2588\u2588\u2588\u2588\u2557\u255A\u2588\u2588\u2588\u2588\u2588\u2588\u2557\u255A\u2588\u2588\u2588\u2588\u2588\u2588\u2554\u255D\u2588\u2588\u2588\u2588\u2588\u2588\u2554\u255D\u2588\u2588\u2588\u2588\u2588\u2588\u2588\u2557
 ${C3.cyan}${C3.bold}  \u255A\u2550\u2550\u2550\u255D  \u255A\u2550\u2550\u2550\u2550\u2550\u2550\u255D    ${C3.yellow}\u255A\u2550\u255D      \u255A\u2550\u2550\u2550\u2550\u2550\u255D \u255A\u2550\u255D  \u255A\u2550\u255D\u255A\u2550\u2550\u2550\u2550\u2550\u2550\u255D \u255A\u2550\u2550\u2550\u2550\u2550\u255D \u255A\u2550\u2550\u2550\u2550\u2550\u255D \u255A\u2550\u2550\u2550\u2550\u2550\u255D \u255A\u2550\u2550\u2550\u2550\u2550\u2550\u255D${C3.reset}
-                                                                  ${C3.dim}v0.2.1${C3.reset}
+                                                                  ${C3.dim}v0.2.2${C3.reset}
 `;
 function showHelp() {
   console.log(BANNER);

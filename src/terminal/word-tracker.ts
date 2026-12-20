@@ -52,15 +52,18 @@ export interface TerminalSession {
   totalWords: number;
   totalSpawns: number;
   lastCommand?: string;
+  lastSpawnAt?: number;
   enabled: boolean;
 }
 
 export class WordTracker {
   private sessionFile: string;
+  private spawnLockFile: string;
   private session: TerminalSession;
   private saveManager: SaveManager;
   private spawnEngine: SpawnEngine;
   private evolutionEngine: EvolutionEngine;
+  private activeSpawn = false;
 
   constructor() {
     const pokeDir = path.join(os.homedir(), '.pokecode');
@@ -68,10 +71,39 @@ export class WordTracker {
       fs.mkdirSync(pokeDir, { recursive: true });
     }
     this.sessionFile = path.join(pokeDir, 'terminal_session.json');
+    this.spawnLockFile = path.join(pokeDir, 'spawn.lock');
     this.saveManager = new SaveManager();
     this.spawnEngine = new SpawnEngine();
     this.evolutionEngine = new EvolutionEngine();
     this.session = this.loadSession();
+  }
+
+  private acquireSpawnLock(staleMs = 10000): boolean {
+    try {
+      const fd = fs.openSync(this.spawnLockFile, 'wx');
+      fs.writeFileSync(fd, `${process.pid}:${Date.now()}`, 'utf-8');
+      fs.closeSync(fd);
+      return true;
+    } catch (err: any) {
+      if (err?.code === 'EEXIST') {
+        try {
+          const stat = fs.statSync(this.spawnLockFile);
+          if (Date.now() - stat.mtimeMs > staleMs) {
+            fs.unlinkSync(this.spawnLockFile);
+            return this.acquireSpawnLock(staleMs);
+          }
+        } catch (_) {}
+      }
+      return false;
+    }
+  }
+
+  private releaseSpawnLock(): void {
+    try {
+      if (fs.existsSync(this.spawnLockFile)) {
+        fs.unlinkSync(this.spawnLockFile);
+      }
+    } catch (_) {}
   }
 
   private loadSession(): TerminalSession {
@@ -92,29 +124,40 @@ export class WordTracker {
 
   private saveSession(): void {
     try {
-      fs.writeFileSync(this.sessionFile, JSON.stringify(this.session, null, 2), 'utf-8');
-    } catch (_) {}
+      const tmp = `${this.sessionFile}.${process.pid}.${Date.now()}.tmp`;
+      fs.writeFileSync(tmp, JSON.stringify(this.session, null, 2), 'utf-8');
+      fs.renameSync(tmp, this.sessionFile);
+    } catch (_) {
+      try {
+        fs.writeFileSync(this.sessionFile, JSON.stringify(this.session, null, 2), 'utf-8');
+      } catch (__) {}
+    }
   }
 
   public getSession(): TerminalSession {
+    this.session = this.loadSession();
     return { ...this.session };
   }
 
   public setEnabled(enabled: boolean): void {
+    this.session = this.loadSession();
     this.session.enabled = enabled;
     this.saveSession();
   }
 
   public setTargetWords(count: number): void {
+    this.session = this.loadSession();
     this.session.targetWords = Math.max(1, count);
     this.saveSession();
   }
 
   /**
-   * Process a command or text string executed in terminal
+   * Process a command or text string executed in terminal.
+   * Always spawns at most ONE Pokemon per trigger and coordinates via an atomic lock file
+   * so concurrent hooks or watcher instances never double-spawn.
    */
   public async processInput(text: string): Promise<boolean> {
-    if (!this.session.enabled || !text) return false;
+    if (!text) return false;
 
     // Filter out internal pokecode commands
     const trimmed = text.trim();
@@ -127,31 +170,54 @@ export class WordTracker {
     const wordCount = words.length;
     if (wordCount === 0) return false;
 
+    // Reload latest persisted state so multiple terminals/hooks never drift
+    this.session = this.loadSession();
+    if (!this.session.enabled) return false;
+
     this.session.wordsTyped += wordCount;
     this.session.totalWords += wordCount;
     this.session.lastCommand = trimmed;
 
-    let spawned = false;
-
     // Check if target words (default 8) threshold reached
     if (this.session.wordsTyped >= this.session.targetWords) {
-      const spawnsToTrigger = Math.floor(this.session.wordsTyped / this.session.targetWords);
       this.session.wordsTyped = this.session.wordsTyped % this.session.targetWords;
-      this.session.totalSpawns += spawnsToTrigger;
 
-      // Save session before rendering so counts stay accurate even if interrupted
+      // Guard against duplicate/overlapping spawns (in-process AND cross-process)
+      const now = Date.now();
+      const cooldownHit = typeof this.session.lastSpawnAt === 'number' && (now - this.session.lastSpawnAt) < 1200;
+      if (this.activeSpawn || cooldownHit) {
+        this.saveSession();
+        return false;
+      }
+
+      if (!this.acquireSpawnLock()) {
+        this.saveSession();
+        return false;
+      }
+
+      // Re-check persisted state inside lock in case another process just spawned
+      const locked = this.loadSession();
+      if (typeof locked.lastSpawnAt === 'number' && (Date.now() - locked.lastSpawnAt) < 1200) {
+        this.releaseSpawnLock();
+        return false;
+      }
+
+      this.session.totalSpawns += 1;
+      this.session.lastSpawnAt = Date.now();
       this.saveSession();
 
-      // Trigger wild Pokémon spawn in terminal!
-      for (let i = 0; i < Math.min(3, spawnsToTrigger); i++) {
+      this.activeSpawn = true;
+      try {
         await this.triggerTerminalSpawn();
-        spawned = true;
+        return true;
+      } finally {
+        this.activeSpawn = false;
+        this.releaseSpawnLock();
       }
-      return spawned;
     }
 
     this.saveSession();
-    return spawned;
+    return false;
   }
 
   /**
