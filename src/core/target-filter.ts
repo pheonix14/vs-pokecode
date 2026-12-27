@@ -96,11 +96,14 @@ export function normalizeTargetFilter(raw?: Partial<TargetFilterConfig> | unknow
     return { mode: 'all', targets: [...ALL_TARGETS] };
   }
   if (obj.mode === 'custom' && Array.isArray(obj.targets)) {
+    if (obj.targets.length === 0) {
+      return { mode: 'none', targets: [] };
+    }
     const clean = dedupeTargets(
       obj.targets.filter((t): t is TargetEnvironment => typeof t === 'string' && VALID_TARGET_SET.has(t))
     );
     if (clean.length === 0) {
-      return { mode: 'none', targets: [] };
+      return { mode: 'all', targets: [...ALL_TARGETS] };
     }
     if (clean.length === ALL_TARGETS.length) {
       return { mode: 'all', targets: [...ALL_TARGETS] };
@@ -132,7 +135,7 @@ export function parseTargetFilterArgs(
 ): TargetFilterConfig {
   const base = normalizeTargetFilter(current);
   const tokens = rawArgs
-    .flatMap(arg => arg.split(','))
+    .flatMap(arg => arg.split(/[,\s]+/))
     .map(t => t.trim())
     .filter(Boolean);
 
@@ -209,15 +212,21 @@ export function parseTargetFilterArgs(
   }
 
   const collected: TargetEnvironment[] = [];
+  let hasAll = false;
   for (const tok of effectiveTokens) {
     const lower = tok.toLowerCase();
     if (lower === 'all' || lower === 'everything' || lower === '*') {
-      return { mode: 'all', targets: [...ALL_TARGETS] };
+      hasAll = true;
+      continue;
     }
     if (lower === 'none' || lower === 'off' || lower === 'pause') {
       throw new TargetFilterParseError('Cannot combine "none" with other targets.');
     }
     collected.push(...resolveAlias(tok));
+  }
+
+  if (hasAll) {
+    return { mode: 'all', targets: [...ALL_TARGETS] };
   }
 
   const deduped = dedupeTargets(collected);
@@ -236,7 +245,7 @@ export function detectTerminalContext(
 ): TerminalContext {
   const inVsCodeTerminal = (env.TERM_PROGRAM || '').toLowerCase() === 'vscode';
 
-  const normalizedExplicit = (explicitShell || env.POKECODE_SHELL || '').trim().toLowerCase();
+  const normalizedExplicit = (explicitShell || '').trim().toLowerCase();
   if (
     normalizedExplicit === 'powershell' ||
     normalizedExplicit === 'cmd' ||
@@ -250,25 +259,30 @@ export function detectTerminalContext(
     return { shell: 'powershell', inVsCodeTerminal };
   }
 
+  // Prefer live shell version markers before inherited env vars
+  if (env.ZSH_VERSION) return { shell: 'zsh', inVsCodeTerminal };
+  if (env.FISH_VERSION) return { shell: 'fish', inVsCodeTerminal };
+  if (env.BASH_VERSION || env.MSYSTEM) return { shell: 'bash', inVsCodeTerminal };
+  if (env.PSExecutionPolicyPreference) return { shell: 'powershell', inVsCodeTerminal };
+
+  const pokeShell = (env.POKECODE_SHELL || '').trim().toLowerCase();
+  if (
+    pokeShell === 'powershell' ||
+    pokeShell === 'cmd' ||
+    pokeShell === 'bash' ||
+    pokeShell === 'zsh' ||
+    pokeShell === 'fish'
+  ) {
+    return { shell: pokeShell, inVsCodeTerminal };
+  }
+
   const shellEnv = (env.SHELL || '').toLowerCase();
-  if (env.ZSH_VERSION || shellEnv.includes('zsh')) {
-    return { shell: 'zsh', inVsCodeTerminal };
-  }
-  if (env.FISH_VERSION || shellEnv.includes('fish')) {
-    return { shell: 'fish', inVsCodeTerminal };
-  }
-  if (env.BASH_VERSION || env.MSYSTEM || shellEnv.includes('bash')) {
-    return { shell: 'bash', inVsCodeTerminal };
-  }
-  if (env.PSExecutionPolicyPreference || env.POWERSHELL_DISTRIBUTION_CHANNEL) {
-    return { shell: 'powershell', inVsCodeTerminal };
-  }
-  if (env.PROMPT !== undefined) {
-    return { shell: 'cmd', inVsCodeTerminal };
-  }
-  if (process.platform === 'win32' && env.PSModulePath) {
-    return { shell: 'powershell', inVsCodeTerminal };
-  }
+  if (shellEnv.includes('zsh')) return { shell: 'zsh', inVsCodeTerminal };
+  if (shellEnv.includes('fish')) return { shell: 'fish', inVsCodeTerminal };
+  if (shellEnv.includes('bash')) return { shell: 'bash', inVsCodeTerminal };
+  if (env.POWERSHELL_DISTRIBUTION_CHANNEL) return { shell: 'powershell', inVsCodeTerminal };
+  if (env.PROMPT !== undefined) return { shell: 'cmd', inVsCodeTerminal };
+  if (process.platform === 'win32' && env.PSModulePath) return { shell: 'powershell', inVsCodeTerminal };
 
   return { shell: 'unknown', inVsCodeTerminal };
 }

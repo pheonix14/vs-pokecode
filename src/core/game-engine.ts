@@ -43,11 +43,17 @@ export class GameEngine {
 
   private watcher: fs.FSWatcher | null = null;
   private syncDebounce: NodeJS.Timeout | null = null;
+  private trainerSaveDebounce: NodeJS.Timeout | null = null;
   private lastSyncedTrainerUpdatedAt = 0;
+  private lastTrainerMtimeMs = 0;
   private lastSettingsMtimeMs = 0;
   private lastActiveEncMtimeMs = 0;
+
   private pendingKeystrokeDelta = 0;
   private pendingLineDelta = 0;
+  private pendingInventoryDeltas: Record<string, number> = {};
+  private pendingBuddyXpGains = 0;
+  private pendingLocalCatches: PokemonInstance[] = [];
   private suppressWatchUntil = 0;
 
   constructor(events: GameEngineEvents, customSavePath?: string) {
@@ -56,14 +62,18 @@ export class GameEngine {
     this.saveManager = new SaveManager(customSavePath);
     this.trainer = this.saveManager.loadTrainer();
     this.settings = this.saveManager.loadSettings();
+
+    const pfs = this.saveManager.getFileSystem();
     this.lastSyncedTrainerUpdatedAt = this.trainer.updatedAt || 0;
-    this.lastSettingsMtimeMs = this.saveManager.getFileSystem().getFileMtimeMs('settings.json');
-    this.lastActiveEncMtimeMs = this.saveManager.getFileSystem().getFileMtimeMs('active_encounter.json');
+    this.lastTrainerMtimeMs = pfs.getFileMtimeMs('trainer.json');
+    this.lastSettingsMtimeMs = pfs.getFileMtimeMs('settings.json');
+    this.lastActiveEncMtimeMs = pfs.getFileMtimeMs('active_encounter.json');
+
     this.spawnEngine = new SpawnEngine();
     this.evolutionEngine = new EvolutionEngine();
 
     this.typingEngine = new TypingEngine({
-      onEncounterReady: () => this.triggerEncounter(),
+      onEncounterReady: () => this.triggerEncounter(false),
       onBuddyXpGain: (amount) => this.grantBuddyXp(amount),
       onItemEarned: (itemId, count) => this.awardItem(itemId, count),
       onStatsUpdate: () => this.broadcastState()
@@ -94,40 +104,112 @@ export class GameEngine {
         // Ignore transient watch errors on Windows directory updates
       });
     } catch (_) {
-      // Directory watch unavailable; manual reloads on save still run
+      // Directory watch unavailable; manual reloads still run on save/actions
     }
   }
 
   private scheduleExternalReload(): void {
-    if (Date.now() < this.suppressWatchUntil) {
-      return;
-    }
+    const waitMs = Math.max(60, this.suppressWatchUntil - Date.now() + 20);
     if (this.syncDebounce) {
       clearTimeout(this.syncDebounce);
     }
     this.syncDebounce = setTimeout(() => {
       this.syncDebounce = null;
       this.syncFromDisk();
-    }, 60);
+    }, waitMs);
+  }
+
+  private scheduleTrainerSave(): void {
+    if (this.trainerSaveDebounce) {
+      clearTimeout(this.trainerSaveDebounce);
+    }
+    this.trainerSaveDebounce = setTimeout(() => {
+      this.trainerSaveDebounce = null;
+      this.persistTrainer();
+    }, 1500);
+  }
+
+  private applyPendingDeltasOnto(base: TrainerProfile): TrainerProfile {
+    const merged: TrainerProfile = {
+      ...base,
+      party: [...base.party],
+      box: [...base.box],
+      inventory: { ...base.inventory },
+      pokedex: { ...base.pokedex },
+      unlockedBadges: [...base.unlockedBadges]
+    };
+
+    merged.totalKeystrokes = (merged.totalKeystrokes || 0) + this.pendingKeystrokeDelta;
+    merged.totalLinesCoded = (merged.totalLinesCoded || 0) + this.pendingLineDelta;
+
+    for (const [itemId, delta] of Object.entries(this.pendingInventoryDeltas)) {
+      if (delta !== 0) {
+        merged.inventory[itemId] = Math.max(0, (merged.inventory[itemId] || 0) + delta);
+      }
+    }
+
+    for (const caught of this.pendingLocalCatches) {
+      const existsInParty = merged.party.some(p => p.instanceId === caught.instanceId);
+      const existsInBox = merged.box.some(b => b.instanceId === caught.instanceId);
+      if (!existsInParty && !existsInBox) {
+        if (merged.party.length < 6) {
+          merged.party.push(caught);
+        } else {
+          merged.box.push(caught);
+        }
+      }
+    }
+
+    for (const [idStr, localEntry] of Object.entries(this.trainer.pokedex)) {
+      const id = Number(idStr);
+      const diskEntry = merged.pokedex[id];
+      if (!diskEntry) {
+        merged.pokedex[id] = localEntry;
+      } else {
+        merged.pokedex[id] = {
+          speciesId: id,
+          seen: diskEntry.seen || localEntry.seen,
+          caught: diskEntry.caught || localEntry.caught,
+          caughtCount: Math.max(diskEntry.caughtCount || 0, localEntry.caughtCount || 0),
+          firstCaughtAt: diskEntry.firstCaughtAt || localEntry.firstCaughtAt,
+          shinyCaught: diskEntry.shinyCaught || localEntry.shinyCaught
+        };
+      }
+    }
+
+    if (this.pendingBuddyXpGains > 0) {
+      const buddy = merged.party.find(p => p.instanceId === merged.activeBuddyId) || merged.party[0];
+      if (buddy) {
+        this.evolutionEngine.addXp(buddy, this.pendingBuddyXpGains);
+      }
+    }
+
+    return merged;
+  }
+
+  private clearPendingDeltas(): void {
+    this.pendingKeystrokeDelta = 0;
+    this.pendingLineDelta = 0;
+    this.pendingInventoryDeltas = {};
+    this.pendingBuddyXpGains = 0;
+    this.pendingLocalCatches = [];
   }
 
   /**
-   * Reload external changes written by terminals or other windows in real time.
+   * Reload external changes written by terminals or other windows in real time without double-counting or dropping local deltas.
    */
   public syncFromDisk(broadcast = true): boolean {
     const pfs = this.saveManager.getFileSystem();
     let changed = false;
 
-    const newerTrainer = this.saveManager.readNewerTrainerFromDisk(this.lastSyncedTrainerUpdatedAt);
+    const newerTrainer = this.saveManager.readNewerTrainerFromDisk(
+      this.lastSyncedTrainerUpdatedAt,
+      this.lastTrainerMtimeMs
+    );
     if (newerTrainer) {
-      newerTrainer.totalKeystrokes =
-        Math.max(newerTrainer.totalKeystrokes, this.trainer.totalKeystrokes) + this.pendingKeystrokeDelta;
-      newerTrainer.totalLinesCoded =
-        Math.max(newerTrainer.totalLinesCoded, this.trainer.totalLinesCoded) + this.pendingLineDelta;
-      this.pendingKeystrokeDelta = 0;
-      this.pendingLineDelta = 0;
-      this.trainer = newerTrainer;
+      this.trainer = this.applyPendingDeltasOnto(newerTrainer);
       this.lastSyncedTrainerUpdatedAt = newerTrainer.updatedAt || Date.now();
+      this.lastTrainerMtimeMs = pfs.getFileMtimeMs('trainer.json');
       changed = true;
     }
 
@@ -150,61 +232,21 @@ export class GameEngine {
     return changed;
   }
 
-  private persistTrainer(includeSettings = false): void {
-    this.mergeDiskTrainerBeforeSave();
+  private persistTrainer(): void {
+    const pfs = this.saveManager.getFileSystem();
+    const newerTrainer = this.saveManager.readNewerTrainerFromDisk(
+      this.lastSyncedTrainerUpdatedAt,
+      this.lastTrainerMtimeMs
+    );
+    if (newerTrainer) {
+      this.trainer = this.applyPendingDeltasOnto(newerTrainer);
+    }
+
     this.suppressWatchUntil = Date.now() + 120;
-    this.saveManager.saveNow(this.trainer, includeSettings ? this.settings : undefined);
+    this.saveManager.saveNow(this.trainer);
     this.lastSyncedTrainerUpdatedAt = this.trainer.updatedAt;
-    this.pendingKeystrokeDelta = 0;
-    this.pendingLineDelta = 0;
-    if (includeSettings) {
-      this.lastSettingsMtimeMs = this.saveManager.getFileSystem().getFileMtimeMs('settings.json');
-    }
-  }
-
-  private mergeDiskTrainerBeforeSave(): void {
-    const newer = this.saveManager.readNewerTrainerFromDisk(this.lastSyncedTrainerUpdatedAt);
-    if (!newer) return;
-
-    const mergedParty = [...newer.party];
-    for (const p of this.trainer.party) {
-      if (!mergedParty.some(mp => mp.instanceId === p.instanceId) && mergedParty.length < 6) {
-        mergedParty.push(p);
-      }
-    }
-    const mergedBox = [...newer.box];
-    for (const b of this.trainer.box) {
-      if (
-        !mergedParty.some(mp => mp.instanceId === b.instanceId) &&
-        !mergedBox.some(mb => mb.instanceId === b.instanceId)
-      ) {
-        mergedBox.push(b);
-      }
-    }
-
-    for (const [idStr, localEntry] of Object.entries(this.trainer.pokedex)) {
-      const id = Number(idStr);
-      const diskEntry = newer.pokedex[id];
-      if (!diskEntry) {
-        newer.pokedex[id] = localEntry;
-      } else {
-        newer.pokedex[id] = {
-          speciesId: id,
-          seen: diskEntry.seen || localEntry.seen,
-          caught: diskEntry.caught || localEntry.caught,
-          caughtCount: Math.max(diskEntry.caughtCount || 0, localEntry.caughtCount || 0),
-          firstCaughtAt: diskEntry.firstCaughtAt || localEntry.firstCaughtAt,
-          shinyCaught: diskEntry.shinyCaught || localEntry.shinyCaught
-        };
-      }
-    }
-
-    newer.party = mergedParty;
-    newer.box = mergedBox;
-    newer.totalKeystrokes = Math.max(newer.totalKeystrokes, this.trainer.totalKeystrokes) + this.pendingKeystrokeDelta;
-    newer.totalLinesCoded = Math.max(newer.totalLinesCoded, this.trainer.totalLinesCoded) + this.pendingLineDelta;
-    this.trainer = newer;
-    this.lastSyncedTrainerUpdatedAt = newer.updatedAt || Date.now();
+    this.lastTrainerMtimeMs = pfs.getFileMtimeMs('trainer.json');
+    this.clearPendingDeltas();
   }
 
   public getTrainer(): TrainerProfile {
@@ -229,7 +271,6 @@ export class GameEngine {
     this.settings = this.saveManager.updateTargetFilter(normalized);
     this.lastSettingsMtimeMs = this.saveManager.getFileSystem().getFileMtimeMs('settings.json');
 
-    // Sync terminal_session.json enabled flag without resetting word counts
     const tracker = new WordTracker(this.customSavePath);
     tracker.setEnabled(normalized.mode !== 'none');
 
@@ -243,18 +284,14 @@ export class GameEngine {
 
   public getExternalTerminalEncounter(): ActiveTerminalEncounter | null {
     const pfs = this.saveManager.getFileSystem();
-    const encPath = path.join(pfs.getBaseDir(), 'active_encounter.json');
-    if (!fs.existsSync(encPath)) return null;
-    try {
-      const raw = fs.readFileSync(encPath, 'utf-8');
-      const enc = JSON.parse(raw) as ActiveTerminalEncounter;
-      if (!enc || !enc.species || Date.now() >= enc.expiresAt) {
-        return null;
-      }
-      return enc;
-    } catch (_) {
+    const res = pfs.readJsonDetailed<ActiveTerminalEncounter>('active_encounter.json');
+    if (res.status !== 'ok' || !res.data || !res.data.species) {
       return null;
     }
+    if (Date.now() >= res.data.expiresAt) {
+      return null;
+    }
+    return res.data;
   }
 
   public getActiveEncounter(): ActiveEncounter | null {
@@ -263,6 +300,10 @@ export class GameEngine {
     }
     const ext = this.getExternalTerminalEncounter();
     if (ext) {
+      const logs = [`Wild ${ext.species.name} appeared from terminal! (${ext.turnsRemaining}/${ext.maxTurns} attempts)`];
+      if (ext.berryName) {
+        logs.push(`Calmed with ${ext.berryName}!`);
+      }
       return {
         encounterId: ext.encounterId,
         pokemon: ext.pokemon,
@@ -271,7 +312,7 @@ export class GameEngine {
         turnsRemaining: ext.turnsRemaining,
         catchSuccessRate: ext.species.baseCatchRate,
         berryUsed: ext.berryName,
-        logs: [`Wild ${ext.species.name} appeared from terminal! (${ext.turnsRemaining}/${ext.maxTurns} attempts)`],
+        logs,
         createdAt: ext.spawnedAt
       };
     }
@@ -292,36 +333,33 @@ export class GameEngine {
       return;
     }
 
+    const linesDelta = Math.max(0, lineChanges);
     this.trainer.totalKeystrokes += 1;
-    this.trainer.totalLinesCoded += Math.max(0, lineChanges);
+    this.trainer.totalLinesCoded += linesDelta;
     this.pendingKeystrokeDelta += 1;
-    this.pendingLineDelta += Math.max(0, lineChanges);
+    this.pendingLineDelta += linesDelta;
 
     this.typingEngine.recordKeystrokes(charCount, lineChanges);
-    this.suppressWatchUntil = Date.now() + 120;
-    this.mergeDiskTrainerBeforeSave();
-    this.saveManager.scheduleSave(this.trainer, this.settings);
+    this.scheduleTrainerSave();
   }
 
   /**
    * Wild encounter trigger (respects VS Code filter unless forced manually)
    */
-  public triggerEncounter(bypassFilter = false): void {
+  public triggerEncounter(bypassFilter = false): boolean {
     this.syncFromDisk(false);
     if (!bypassFilter && !this.isActiveInVsCode()) {
-      return;
+      return false;
     }
 
-    // Only spawn if no encounter currently active or existing one is finished
     if (this.activeEncounter && this.activeEncounter.status === 'ACTIVE') {
-      return;
+      return false;
     }
 
     const streak = this.typingEngine.getStats().currentStreak;
     this.activeEncounter = this.spawnEngine.generateEncounter(this.trainer, streak);
     this.activeBerryMultiplier = 1.0;
 
-    // Register encounter in Pokedex as seen
     const speciesId = this.activeEncounter.species.id;
     if (!this.trainer.pokedex[speciesId]) {
       this.trainer.pokedex[speciesId] = {
@@ -339,7 +377,6 @@ export class GameEngine {
     this.events.onEncounterSpawned(this.activeEncounter);
     this.broadcastState();
 
-    // Auto-throw if setting enabled and user has standard pokeball
     if (this.settings.autoThrowPokeball && (this.trainer.inventory['pokeball'] || 0) > 0) {
       setTimeout(() => {
         if (this.activeEncounter && this.activeEncounter.status === 'ACTIVE') {
@@ -347,6 +384,7 @@ export class GameEngine {
         }
       }, 500);
     }
+    return true;
   }
 
   /**
@@ -367,8 +405,8 @@ export class GameEngine {
       return { success: false, message: `You have no ${ITEMS_DATABASE[ballId]?.name || ballId}s left!` };
     }
 
-    // Deduct ball from inventory
     this.trainer.inventory[ballId] = currentCount - 1;
+    this.pendingInventoryDeltas[ballId] = (this.pendingInventoryDeltas[ballId] || 0) - 1;
 
     const ballItem = ITEMS_DATABASE[ballId];
     const ballMultiplier = ballItem?.catchBonus || 1.0;
@@ -379,21 +417,19 @@ export class GameEngine {
       this.activeBerryMultiplier
     );
 
-    // Reset berry effect after throw
     this.activeBerryMultiplier = 1.0;
 
     if (result.success) {
       this.activeEncounter.status = 'CAUGHT';
       const caughtPokemon = this.activeEncounter.pokemon;
+      this.pendingLocalCatches.push(caughtPokemon);
 
-      // Add to party or box
       if (this.trainer.party.length < 6) {
         this.trainer.party.push(caughtPokemon);
       } else {
         this.trainer.box.push(caughtPokemon);
       }
 
-      // Update Pokédex
       const pEntry = this.trainer.pokedex[caughtPokemon.speciesId] || {
         speciesId: caughtPokemon.speciesId,
         seen: true,
@@ -413,7 +449,6 @@ export class GameEngine {
       }
       this.trainer.pokedex[caughtPokemon.speciesId] = pEntry;
 
-      // Award Trainer XP
       this.trainer.totalXp += this.activeEncounter.species.baseXpYield;
       this.checkTrainerLevel();
 
@@ -453,11 +488,13 @@ export class GameEngine {
     };
 
     this.trainer.inventory[ballId] = currentCount - 1;
+    this.pendingInventoryDeltas[ballId] = (this.pendingInventoryDeltas[ballId] || 0) - 1;
     const ballItem = ITEMS_DATABASE[ballId];
     const result = this.spawnEngine.attemptCatch(tempEnc, ballItem?.catchBonus || 1.0, ext.berryMultiplier || 1.0);
-    const encFile = path.join(this.saveManager.getFileSystem().getBaseDir(), 'active_encounter.json');
+    const pfs = this.saveManager.getFileSystem();
 
     if (result.success) {
+      this.pendingLocalCatches.push(ext.pokemon);
       if (this.trainer.party.length < 6) {
         this.trainer.party.push(ext.pokemon);
       } else {
@@ -480,6 +517,7 @@ export class GameEngine {
       this.trainer.totalXp += ext.species.baseXpYield;
       this.checkTrainerLevel();
 
+      this.suppressWatchUntil = Date.now() + 120;
       tracker.fleeEncounter();
       this.persistTrainer();
       this.events.onCatchSuccess(ext.pokemon, isNew);
@@ -488,6 +526,7 @@ export class GameEngine {
     }
 
     if (result.escaped || tempEnc.turnsRemaining <= 0) {
+      this.suppressWatchUntil = Date.now() + 120;
       tracker.fleeEncounter();
       this.persistTrainer();
       this.broadcastState();
@@ -499,7 +538,7 @@ export class GameEngine {
     ext.berryName = undefined;
     try {
       this.suppressWatchUntil = Date.now() + 120;
-      fs.writeFileSync(encFile, JSON.stringify(ext, null, 2), 'utf-8');
+      pfs.atomicWriteJson('active_encounter.json', ext);
     } catch (_) {}
     this.persistTrainer();
     this.broadcastState();
@@ -528,6 +567,7 @@ export class GameEngine {
     }
 
     this.trainer.inventory[berryId] = count - 1;
+    this.pendingInventoryDeltas[berryId] = (this.pendingInventoryDeltas[berryId] || 0) - 1;
     const berryItem = ITEMS_DATABASE[berryId];
     this.activeBerryMultiplier = berryItem?.catchBonus || 1.5;
 
@@ -550,6 +590,7 @@ export class GameEngine {
     const ext = this.getExternalTerminalEncounter();
     if (ext) {
       const tracker = new WordTracker(this.customSavePath);
+      this.suppressWatchUntil = Date.now() + 120;
       tracker.fleeEncounter();
       this.broadcastState();
     }
@@ -574,17 +615,18 @@ export class GameEngine {
     const buddy = this.getBuddy();
     if (!buddy) return;
 
+    this.pendingBuddyXpGains += amount;
     const result = this.evolutionEngine.addXp(buddy, amount);
     if (result.leveledUp) {
       this.events.onLevelUp(buddy, result);
-      this.suppressWatchUntil = Date.now() + 120;
-      this.saveManager.scheduleSave(this.trainer, this.settings);
+      this.scheduleTrainerSave();
     }
   }
 
   private awardItem(itemId: string, count: number): void {
     const current = this.trainer.inventory[itemId] || 0;
     this.trainer.inventory[itemId] = current + count;
+    this.pendingInventoryDeltas[itemId] = (this.pendingInventoryDeltas[itemId] || 0) + count;
     const itemName = ITEMS_DATABASE[itemId]?.name || itemId;
     this.events.onItemDrop(itemName, count);
   }
@@ -594,7 +636,6 @@ export class GameEngine {
     if (this.trainer.totalXp >= needed) {
       this.trainer.level += 1;
       this.events.onNotification(`Trainer Level Up! You are now Level ${this.trainer.level}!`, 'success');
-      // Reward an Ultra Ball and Golden Razz
       this.awardItem('ultraball', 2);
       this.awardItem('goldenrazz', 1);
     }
@@ -622,14 +663,25 @@ export class GameEngine {
     this.events.onStateUpdate(this.getFullState());
   }
 
-  public forceSpawn(): void {
-    this.typingEngine.forceEncounter();
+  /**
+   * Manually summon an encounter (bypasses passive filter; returns false if one is already active).
+   */
+  public forceSpawn(): boolean {
+    if (this.activeEncounter && this.activeEncounter.status === 'ACTIVE') {
+      return false;
+    }
+    this.typingEngine['stats'].encounterMeter = 0;
+    return this.triggerEncounter(true);
   }
 
   public dispose(): void {
     if (this.syncDebounce) {
       clearTimeout(this.syncDebounce);
       this.syncDebounce = null;
+    }
+    if (this.trainerSaveDebounce) {
+      clearTimeout(this.trainerSaveDebounce);
+      this.trainerSaveDebounce = null;
     }
     if (this.watcher) {
       try {
@@ -639,6 +691,6 @@ export class GameEngine {
     }
     this.typingEngine.dispose();
     this.saveManager.dispose();
-    this.persistTrainer(true);
+    this.persistTrainer();
   }
 }

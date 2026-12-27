@@ -84,6 +84,17 @@ function startWebPreview() {
   });
 }
 
+function parseShellArg(rawVal: string, allowAuto: boolean): 'auto' | ShellKind | null {
+  const lower = rawVal.trim().toLowerCase();
+  if (allowAuto && lower === 'auto') return 'auto';
+  if (lower === 'ps' || lower === 'pwsh' || lower === 'powershell') return 'powershell';
+  if (lower === 'cmd' || lower === 'command-prompt') return 'cmd';
+  if (lower === 'bash' || lower === 'gitbash' || lower === 'git-bash') return 'bash';
+  if (lower === 'zsh') return 'zsh';
+  if (lower === 'fish') return 'fish';
+  return null;
+}
+
 function showDoctor(installer: PluginInstaller, tracker: WordTracker) {
   const pokeDir = path.join(os.homedir(), '.pokecode');
   const cacheDir = path.join(pokeDir, 'cache', 'images');
@@ -92,10 +103,15 @@ function showDoctor(installer: PluginInstaller, tracker: WordTracker) {
     : 0;
   const hooks = installer.getStatus();
   const colorMode = detectColorMode();
-  const pathDirs = (process.env.PATH || '').split(path.delimiter).map(d => d.toLowerCase());
-  const localBin = path.join(os.homedir(), '.local', 'bin');
-  const npmBin = process.env.APPDATA ? path.join(process.env.APPDATA, 'npm') : '';
-  const binOnPath = pathDirs.includes(localBin.toLowerCase()) || (npmBin ? pathDirs.includes(npmBin.toLowerCase()) : false);
+  const normDir = (d: string) => d.replace(/[\\/]+$/, '').toLowerCase();
+  const pathDirs = (process.env.PATH || '').split(path.delimiter).map(normDir).filter(Boolean);
+  const localBin = normDir(path.join(os.homedir(), '.local', 'bin'));
+  const npmBin = process.env.APPDATA ? normDir(path.join(process.env.APPDATA, 'npm')) : '';
+  const binDir = process.argv[1] ? normDir(path.dirname(process.argv[1])) : '';
+  const binOnPath =
+    pathDirs.includes(localBin) ||
+    Boolean(npmBin && pathDirs.includes(npmBin)) ||
+    Boolean(binDir && pathDirs.includes(binDir));
   const nodeMajor = parseInt(process.versions.node.split('.')[0], 10);
   const active = tracker.getActiveEncounter();
   const filter = tracker.getFilter();
@@ -148,20 +164,32 @@ async function main() {
     case 'install': {
       const shellFlag = args.find(a => a.startsWith('--shell='));
       const targetFlag = args.find(a => a.startsWith('--target='));
-      const rawTarget = shellFlag ? shellFlag.split('=')[1].toLowerCase() : 'auto';
-      const target: 'auto' | ShellKind =
-        rawTarget === 'powershell' ||
-        rawTarget === 'cmd' ||
-        rawTarget === 'bash' ||
-        rawTarget === 'zsh' ||
-        rawTarget === 'fish'
-          ? rawTarget
-          : 'auto';
+
+      let target: 'auto' | ShellKind = 'auto';
+      if (shellFlag) {
+        const parsedShell = parseShellArg(shellFlag.slice('--shell='.length), true);
+        if (!parsedShell) {
+          console.error(`${C.red}Unknown shell "${shellFlag.slice('--shell='.length)}". Valid: auto, powershell, cmd, bash, zsh, fish.${C.reset}\n`);
+          process.exitCode = 1;
+          break;
+        }
+        target = parsedShell;
+      }
+
+      let requestedFilter = null;
+      if (targetFlag) {
+        try {
+          requestedFilter = parseTargetFilterArgs([targetFlag.slice('--target='.length)], tracker.getFilter());
+        } catch (err: any) {
+          console.error(`${C.red}${err?.message || err}${C.reset}\n`);
+          process.exitCode = 1;
+          break;
+        }
+      }
 
       const res = installer.installAll(target);
-      if (targetFlag) {
-        const filterVal = targetFlag.slice('--target='.length);
-        tracker.setFilter(parseTargetFilterArgs([filterVal], tracker.getFilter()));
+      if (requestedFilter) {
+        tracker.setFilter(requestedFilter);
       } else if (tracker.getFilter().mode === 'none') {
         tracker.setFilter(DEFAULT_TARGET_FILTER);
       } else {
@@ -194,15 +222,16 @@ async function main() {
     case 'disable':
     case 'uninstall': {
       const shellFlag = args.find(a => a.startsWith('--shell='));
-      const rawTarget = shellFlag ? shellFlag.split('=')[1].toLowerCase() : '';
-      const target: ShellKind | undefined =
-        rawTarget === 'powershell' ||
-        rawTarget === 'cmd' ||
-        rawTarget === 'bash' ||
-        rawTarget === 'zsh' ||
-        rawTarget === 'fish'
-          ? rawTarget
-          : undefined;
+      let target: ShellKind | undefined;
+      if (shellFlag) {
+        const parsedShell = parseShellArg(shellFlag.slice('--shell='.length), false);
+        if (!parsedShell || parsedShell === 'auto') {
+          console.error(`${C.red}Unknown shell "${shellFlag.slice('--shell='.length)}". Valid: powershell, cmd, bash, zsh, fish.${C.reset}\n`);
+          process.exitCode = 1;
+          break;
+        }
+        target = parsedShell;
+      }
       installer.uninstallAll(target);
       if (!target) {
         tracker.setEnabled(false);
@@ -217,22 +246,39 @@ async function main() {
       runFilterCommand(args.slice(1), installer, tracker);
       break;
 
-    case 'only':
-      runFilterCommand(args.length > 1 ? ['only', ...args.slice(1)] : [], installer, tracker);
+    case 'only': {
+      const onlyArgs = args.slice(1);
+      if (onlyArgs.length === 1 && ['help', '--help', '-h'].includes(onlyArgs[0].toLowerCase())) {
+        printHelp('', 'filter');
+      } else {
+        runFilterCommand(onlyArgs.length > 0 ? ['only', ...onlyArgs] : [], installer, tracker);
+      }
       break;
+    }
 
     case 'hook': {
       const hookArgs = args.slice(1);
       let explicitShell: string | undefined;
+      let decodedText: string | undefined;
       const textParts: string[] = [];
       for (const a of hookArgs) {
         if (a.startsWith('--shell=')) {
           explicitShell = a.slice('--shell='.length);
+        } else if (a.startsWith('--hex=')) {
+          const hexStr = a.slice('--hex='.length);
+          if (/^[0-9a-fA-F]*$/.test(hexStr) && hexStr.length % 2 === 0) {
+            decodedText = Buffer.from(hexStr, 'hex').toString('utf-8');
+          }
+        } else if (a.startsWith('--b64=')) {
+          try {
+            decodedText = Buffer.from(a.slice('--b64='.length), 'base64').toString('utf-8');
+          } catch (_) {}
         } else {
           textParts.push(a);
         }
       }
-      await tracker.processInput(textParts.join(' '), { shell: explicitShell });
+      const cmdText = decodedText !== undefined ? decodedText : textParts.join(' ');
+      await tracker.processInput(cmdText, { shell: explicitShell });
       break;
     }
 

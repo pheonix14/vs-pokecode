@@ -123,6 +123,7 @@
           <div class="help-cli-hint">
             CLI: <code>pokecode filter</code> | <code>pokecode help</code> | <code>pokecode doctor</code>
           </div>
+          <button id="btn-full-help" class="secondary-btn" style="width: 100%; margin-top: 6px;">Open Full Help Guide</button>
         </div>
       </header>
 
@@ -443,6 +444,8 @@ function spawnLegendary() {
         else if (arg === 'terminals') simFilter = { mode: 'custom', targets: ['powershell', 'cmd', 'bash', 'zsh', 'fish', 'vscode-terminal'] };
         else simFilter = { mode: 'custom', targets: [arg] };
         broadcastSimState();
+      } else if (ev.data && ev.data.type === 'OPEN_HELP') {
+        alert('In VS Code, this opens the full VS POKECODE Help & Guide panel! Run "pokecode help" in your terminal for CLI docs.');
       }
     });
 

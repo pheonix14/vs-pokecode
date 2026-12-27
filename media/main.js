@@ -267,11 +267,18 @@
       }
       document.querySelectorAll('.quick-filter-btn[data-filter]').forEach(btn => {
         const key = btn.dataset.filter;
+        const tList = Array.isArray(targetFilter.targets) ? targetFilter.targets : [];
+        const isTerminals =
+          targetFilter.mode === 'custom' &&
+          tList.length === 6 &&
+          !tList.includes('vscode-ext') &&
+          ['powershell', 'cmd', 'bash', 'zsh', 'fish', 'vscode-terminal'].every(t => tList.includes(t));
         const active =
           (key === 'all' && targetFilter.mode === 'all') ||
           (key === 'none' && targetFilter.mode === 'none') ||
-          (targetFilter.mode === 'custom' && Array.isArray(targetFilter.targets) && targetFilter.targets.length === 1 && targetFilter.targets[0] === key) ||
-          (key === 'vscode' && targetFilter.mode === 'custom' && Array.isArray(targetFilter.targets) && targetFilter.targets.length === 2 && targetFilter.targets.includes('vscode-ext') && targetFilter.targets.includes('vscode-terminal'));
+          (key === 'terminals' && isTerminals) ||
+          (targetFilter.mode === 'custom' && tList.length === 1 && tList[0] === key) ||
+          (key === 'vscode' && targetFilter.mode === 'custom' && tList.length === 2 && tList.includes('vscode-ext') && tList.includes('vscode-terminal'));
         btn.classList.toggle('active', Boolean(active));
       });
     }

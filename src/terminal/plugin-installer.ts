@@ -141,9 +141,13 @@ export class PluginInstaller {
 
 $env:POKECODE_SHELL = 'powershell'
 
-foreach ($pkBin in @((Join-Path $env:APPDATA 'npm'), (Join-Path $HOME '.local\\bin'))) {
-  if ((Test-Path $pkBin) -and ($env:PATH -notlike "*$pkBin*")) {
-    $env:PATH = "$pkBin;$env:PATH"
+$pkBins = @((Join-Path $HOME '.local\\bin'))
+if ($env:APPDATA) {
+  $pkBins = @((Join-Path $env:APPDATA 'npm')) + $pkBins
+}
+foreach ($pkBin in $pkBins) {
+  if ($pkBin -and (Test-Path $pkBin) -and ($env:PATH -notlike "*$pkBin*")) {
+    $env:PATH = "$pkBin$([System.IO.Path]::PathSeparator)$env:PATH"
   }
 }
 
@@ -167,9 +171,13 @@ function global:prompt {
     $pkHist = Get-History -Count 1 -ErrorAction SilentlyContinue
     if ($pkHist -and ($pkHist.Id -gt $global:_POKECODE_LAST_HIST_ID)) {
       $global:_POKECODE_LAST_HIST_ID = $pkHist.Id
-      $pkCmd = Get-Command pokecode -ErrorAction SilentlyContinue
-      if ($pkCmd) {
-        & $pkCmd.Source hook --shell=powershell "$($pkHist.CommandLine)"
+      $pkLine = "$($pkHist.CommandLine)".Trim()
+      if ($pkLine -and ($pkLine -notmatch '^(pokecode|_pokecode)(\\s|$)')) {
+        $pkCmd = Get-Command pokecode -ErrorAction SilentlyContinue
+        if ($pkCmd) {
+          $pkB64 = [Convert]::ToBase64String([System.Text.Encoding]::UTF8.GetBytes($pkLine))
+          & $pkCmd.Source hook --shell=powershell "--b64=$pkB64"
+        }
       }
     }
   } catch {
@@ -186,31 +194,50 @@ function global:prompt {
   }
 
   public generateCmdPluginScripts(): void {
+    // Avoid expanding %PATH% inside parenthesized if (...) blocks so entries like C:\Program Files (x86)\... never break cmd.exe syntax.
     const cmdContent = `@echo off
 if "%POKECODE_NO_AUTORUN%"=="1" goto :eof
 setlocal EnableDelayedExpansion
 set "_pk_cl=!CMDCMDLINE!"
+set "_pk_sp= !_pk_cl:"= ! "
 set "_pk_skip=0"
-if not "!_pk_cl: /c=!"=="!_pk_cl!" set "_pk_skip=1"
-if not "!_pk_cl: /r=!"=="!_pk_cl!" set "_pk_skip=1"
-if "!_pk_skip!"=="1" (
-  endlocal
-  goto :eof
-)
+if not "!_pk_sp: /c =!"=="!_pk_sp!" set "_pk_skip=1"
+if not "!_pk_sp: /r =!"=="!_pk_sp!" set "_pk_skip=1"
+if "!_pk_skip!"=="1" goto :_pk_done_skip
 endlocal
 set "POKECODE_SHELL=cmd"
-if exist "%APPDATA%\\npm" (
-  echo ;%PATH%; | findstr /I /C:";%APPDATA%\\npm;" >nul 2>&1 || set "PATH=%APPDATA%\\npm;%PATH%"
+if defined APPDATA call :_pk_add_path "%APPDATA%\\npm"
+if defined USERPROFILE call :_pk_add_path "%USERPROFILE%\\.local\\bin"
+goto :eof
+
+:_pk_done_skip
+endlocal
+goto :eof
+
+:_pk_add_path
+if "%~1"=="" goto :eof
+if not exist "%~1" goto :eof
+setlocal EnableDelayedExpansion
+set "_pk_hay=;!PATH!;"
+if "!_pk_hay:;%~1;=!"=="!_pk_hay!" (
+  endlocal & set "PATH=%~1;%PATH%"
+) else (
+  endlocal
 )
-if exist "%USERPROFILE%\\.local\\bin" (
-  echo ;%PATH%; | findstr /I /C:";%USERPROFILE%\\.local\\bin;" >nul 2>&1 || set "PATH=%USERPROFILE%\\.local\\bin;%PATH%"
-)
+goto :eof
 `;
     fs.writeFileSync(this.cmdPluginFile, cmdContent, 'utf-8');
 
+    // Pure-Lua hex encoding prevents any cmd.exe quote / metacharacter injection in os.execute.
     const luaContent = `-- VS POKECODE Clink Hook for Windows CMD
 -- Automatically tracks commands typed in cmd.exe when Clink is installed.
 if not clink then return end
+
+local function hex_encode(str)
+  return (str:gsub(".", function(c)
+    return string.format("%02x", string.byte(c))
+  end))
+end
 
 local function pokecode_onendedit(line)
   if not line or line == "" then return end
@@ -220,8 +247,7 @@ local function pokecode_onendedit(line)
   if lower:sub(1, 8) == "pokecode" or lower:sub(1, 9) == "_pokecode" then
     return
   end
-  local escaped = trimmed:gsub('"', '\\"')
-  os.execute('pokecode hook --shell=cmd "' .. escaped .. '"')
+  os.execute("pokecode hook --shell=cmd --hex=" .. hex_encode(trimmed))
 end
 
 if clink.onendedit then
@@ -385,20 +411,57 @@ end
     }
   }
 
-  private stripPokecodeFromAutoRun(current: string | null): string {
-    if (!current) return '';
-    return current
-      .split(/\s*&\s*/)
-      .map(s => s.trim())
-      .filter(s => s.length > 0 && !s.toLowerCase().includes('pokecode.plugin.cmd'))
-      .join(' & ');
+  /**
+   * Remove pokecode's AutoRun segment while preserving quotes, `&&`, `||`, and `&` operators on existing commands.
+   */
+  public stripPokecodeFromAutoRun(current: string | null): string {
+    if (!current || !current.trim()) return '';
+
+    const parts: Array<{ cmd: string; opAfter: string }> = [];
+    let buf = '';
+    let inQuotes = false;
+
+    for (let i = 0; i < current.length; i++) {
+      const ch = current[i];
+      if (ch === '"') {
+        inQuotes = !inQuotes;
+        buf += ch;
+        continue;
+      }
+      if (!inQuotes && (ch === '&' || ch === '|')) {
+        const next = current[i + 1];
+        const op = next === ch ? ch + next : ch;
+        if (op.length === 2) i++;
+        parts.push({ cmd: buf.trim(), opAfter: op });
+        buf = '';
+        continue;
+      }
+      buf += ch;
+    }
+    if (buf.trim().length > 0 || parts.length === 0) {
+      parts.push({ cmd: buf.trim(), opAfter: '' });
+    }
+
+    const kept = parts.filter(
+      p => p.cmd.length > 0 && !p.cmd.toLowerCase().includes('pokecode.plugin.cmd')
+    );
+    if (kept.length === 0) return '';
+
+    let out = '';
+    for (let i = 0; i < kept.length; i++) {
+      out += kept[i].cmd;
+      if (i < kept.length - 1) {
+        const op = kept[i].opAfter || '&';
+        out += ` ${op} `;
+      }
+    }
+    return out.trim();
   }
 
   public installToCmd(): boolean {
     if (!this.isWindows) return false;
     this.generateCmdPluginScripts();
 
-    // Install Clink script if Clink directory exists
     const clinkDir = path.join(this.localAppData, 'clink');
     if (fs.existsSync(clinkDir)) {
       fs.copyFileSync(this.clinkPluginFile, path.join(clinkDir, 'pokecode.lua'));
@@ -436,7 +499,6 @@ end
       '[ -f "$HOME/.pokecode/pokecode.plugin.bash" ] && source "$HOME/.pokecode/pokecode.plugin.bash"'
     ]);
 
-    // Git Bash on Windows starts as a login shell and reads ~/.bash_profile
     if (this.isWindows || fs.existsSync(this.bashProfileFile)) {
       const bpExisting = fs.existsSync(this.bashProfileFile)
         ? fs.readFileSync(this.bashProfileFile, 'utf-8')
@@ -552,12 +614,17 @@ end
       this.removeFencedBlock(this.ps5ProfileFile);
       this.removeFencedBlock(this.ps7ProfileFile);
       this.removeFencedBlock(this.psUnixProfileFile);
+      if (fs.existsSync(this.psPluginFile)) {
+        try { fs.unlinkSync(this.psPluginFile); } catch (_) {}
+      }
     }
 
     if (removeCmd) {
       const clinkTarget = path.join(this.localAppData, 'clink', 'pokecode.lua');
-      if (fs.existsSync(clinkTarget)) {
-        try { fs.unlinkSync(clinkTarget); } catch (_) {}
+      for (const f of [clinkTarget, this.clinkPluginFile, this.cmdPluginFile]) {
+        if (fs.existsSync(f)) {
+          try { fs.unlinkSync(f); } catch (_) {}
+        }
       }
       if (this.isWindows && !this.skipRegistry) {
         const existing = this.readCmdAutoRun();
@@ -578,6 +645,9 @@ end
         /\n?# VS POKECODE Terminal Plugin[^\n]*\n[^\n]*pokecode\.plugin\.bash"[^\n]*\n?/g
       );
       this.removeFencedBlock(this.bashProfileFile);
+      if (fs.existsSync(this.bashPluginFile)) {
+        try { fs.unlinkSync(this.bashPluginFile); } catch (_) {}
+      }
     }
 
     if (removeZsh) {
@@ -585,6 +655,9 @@ end
         this.zshrcFile,
         /\n?# VS POKECODE Terminal Plugin[^\n]*\n[^\n]*pokecode\.plugin\.zsh"[^\n]*\n?/g
       );
+      if (fs.existsSync(this.zshPluginFile)) {
+        try { fs.unlinkSync(this.zshPluginFile); } catch (_) {}
+      }
     }
 
     if (removeFish && fs.existsSync(this.fishPluginFile)) {
@@ -597,9 +670,11 @@ end
   }
 
   public getStatus(): Record<ShellKind, boolean> {
-    const hasPs = [this.ps5ProfileFile, this.ps7ProfileFile, this.psUnixProfileFile].some(
-      p => fs.existsSync(p) && fs.readFileSync(p, 'utf-8').includes('pokecode.plugin.ps1')
-    );
+    const hasPs =
+      fs.existsSync(this.psPluginFile) &&
+      [this.ps5ProfileFile, this.ps7ProfileFile, this.psUnixProfileFile].some(
+        p => fs.existsSync(p) && fs.readFileSync(p, 'utf-8').includes('pokecode.plugin.ps1')
+      );
 
     const hasCmdFile = fs.existsSync(this.cmdPluginFile);
     const hasClink = fs.existsSync(path.join(this.localAppData, 'clink', 'pokecode.lua'));
@@ -611,9 +686,11 @@ end
     const hasCmd = this.skipRegistry ? hasCmdFile : (hasCmdFile && (hasCmdReg || hasClink));
 
     const hasBash =
+      fs.existsSync(this.bashPluginFile) &&
       fs.existsSync(this.bashrcFile) &&
       fs.readFileSync(this.bashrcFile, 'utf-8').includes('pokecode.plugin.bash');
     const hasZsh =
+      fs.existsSync(this.zshPluginFile) &&
       fs.existsSync(this.zshrcFile) &&
       fs.readFileSync(this.zshrcFile, 'utf-8').includes('pokecode.plugin.zsh');
     const hasFish = fs.existsSync(this.fishPluginFile);

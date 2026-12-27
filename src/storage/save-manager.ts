@@ -1,3 +1,5 @@
+import * as fs from 'fs';
+import * as path from 'path';
 import { PokeFileSystem } from './file-system';
 import { TrainerProfile, GameSettings, PokemonInstance, PokedexEntry, TargetFilterConfig } from '../types';
 import { POKEMON_DATABASE } from '../data/pokemon-db';
@@ -19,12 +21,27 @@ export class SaveManager {
   }
 
   /**
-   * Load or initialize trainer profile
+   * Load or initialize trainer profile (recovers from backup if trainer.json is corrupt)
    */
   public loadTrainer(): TrainerProfile {
-    const raw = this.fs.readJson<TrainerProfile>('trainer.json');
-    if (raw && raw.version) {
-      return this.migrateTrainer(raw);
+    const res = this.fs.readJsonDetailed<TrainerProfile>('trainer.json');
+    if (res.status === 'ok' && res.data && res.data.version) {
+      return this.migrateTrainer(res.data);
+    }
+    if (res.status === 'corrupt' || (res.status === 'ok' && !res.data?.version)) {
+      const recovered = this.fs.readLatestValidBackup<TrainerProfile>('trainer');
+      if (recovered && recovered.version) {
+        const migrated = this.migrateTrainer(recovered);
+        this.fs.atomicWriteJson('trainer.json', migrated);
+        return migrated;
+      }
+      // Preserve corrupt file for inspection rather than silently wiping
+      try {
+        const corruptPath = path.join(this.fs.getBaseDir(), 'trainer.json');
+        if (fs.existsSync(corruptPath)) {
+          fs.renameSync(corruptPath, `${corruptPath}.corrupt.${Date.now()}`);
+        }
+      } catch (_) {}
     }
     return this.createNewTrainer();
   }
@@ -33,8 +50,9 @@ export class SaveManager {
    * Load or initialize game settings
    */
   public loadSettings(): GameSettings {
-    const raw = this.fs.readJson<GameSettings>('settings.json');
-    if (raw) {
+    const res = this.fs.readJsonDetailed<GameSettings>('settings.json');
+    if (res.status === 'ok' && res.data) {
+      const raw = res.data;
       const normalized = normalizeTargetFilter(raw.targetFilter);
       const settings: GameSettings = {
         soundEnabled: raw.soundEnabled ?? true,
@@ -112,12 +130,21 @@ export class SaveManager {
   }
 
   /**
-   * Read latest trainer from disk only if it exists and is newer than lastSyncedUpdatedAt.
+   * Read latest trainer from disk only if it exists and is newer than last known timestamp/mtime.
    */
-  public readNewerTrainerFromDisk(lastSyncedUpdatedAt: number): TrainerProfile | null {
-    const disk = this.fs.readJson<TrainerProfile>('trainer.json');
-    if (disk && disk.version && (disk.updatedAt || 0) > lastSyncedUpdatedAt) {
-      return this.migrateTrainer(disk);
+  public readNewerTrainerFromDisk(
+    lastSyncedUpdatedAt: number,
+    lastKnownMtimeMs = 0
+  ): TrainerProfile | null {
+    const mtime = this.fs.getFileMtimeMs('trainer.json');
+    const res = this.fs.readJsonDetailed<TrainerProfile>('trainer.json');
+    if (
+      res.status === 'ok' &&
+      res.data &&
+      res.data.version &&
+      ((res.data.updatedAt || 0) > lastSyncedUpdatedAt || (mtime > 0 && mtime > lastKnownMtimeMs))
+    ) {
+      return this.migrateTrainer(res.data);
     }
     return null;
   }

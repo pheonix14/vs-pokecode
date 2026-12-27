@@ -1,4 +1,5 @@
 import * as vscode from 'vscode';
+import * as crypto from 'crypto';
 import { GameEngine } from './core/game-engine';
 import { PokeStatusBar } from './ui/status-bar';
 import { PokeWebviewProvider } from './ui/webview-provider';
@@ -140,8 +141,12 @@ export function activate(context: vscode.ExtensionContext) {
 
   context.subscriptions.push(
     vscode.commands.registerCommand('vs-pokecode.spawnWild', () => {
-      gameEngine.forceSpawn();
-      vscode.window.showInformationMessage('Summoned a wild Pokemon encounter!');
+      const spawned = gameEngine.forceSpawn();
+      if (spawned) {
+        vscode.window.showInformationMessage('Summoned a wild Pokemon encounter!');
+      } else {
+        vscode.window.showInformationMessage('A wild Pokemon encounter is already active!');
+      }
     })
   );
 
@@ -183,6 +188,34 @@ export function activate(context: vscode.ExtensionContext) {
       }
     })
   );
+
+  const applyVsCodeFilter = (rawArgs: string[]) => {
+    const next = parseTargetFilterArgs(rawArgs, gameEngine.getTargetFilter());
+    const saved = gameEngine.setTargetFilter(next);
+    try {
+      const installer = new PluginInstaller();
+      const status = installer.getStatus();
+      if (saved.mode === 'all') {
+        if (!status.powershell || (!status.cmd && process.platform === 'win32') || !status.bash) {
+          installer.installAll('auto');
+        }
+      } else if (saved.mode === 'custom') {
+        for (const t of saved.targets) {
+          if (
+            (t === 'powershell' || t === 'cmd' || t === 'bash' || t === 'zsh' || t === 'fish') &&
+            !status[t]
+          ) {
+            if (t === 'fish' && process.platform === 'win32') continue;
+            if (t === 'cmd' && process.platform !== 'win32') continue;
+            installer.installAll(t);
+          }
+        }
+      }
+    } catch (_) {}
+    vscode.window.showInformationMessage(
+      `VS POKECODE filter set to: ${formatTargetFilterSummary(saved)}`
+    );
+  };
 
   context.subscriptions.push(
     vscode.commands.registerCommand('vs-pokecode.filterTargets', async () => {
@@ -235,45 +268,27 @@ export function activate(context: vscode.ExtensionContext) {
       });
       if (!picked) return;
 
-      let nextFilter;
-      if (picked.custom) {
-        const currentSet = new Set<TargetEnvironment>(current.targets);
-        const picks = await vscode.window.showQuickPick(
-          ALL_TARGETS.map(t => ({
-            label: t,
-            picked: currentSet.has(t)
-          })),
-          {
-            canPickMany: true,
-            placeHolder: 'Select active environments for VS POKECODE'
-          }
-        );
-        if (!picks) return;
-        nextFilter = picks.length === 0
-          ? parseTargetFilterArgs(['none'], current)
-          : parseTargetFilterArgs(picks.map(p => p.label), current);
-      } else if (picked.args) {
-        nextFilter = parseTargetFilterArgs(picked.args, current);
-      }
-
-      if (!nextFilter) return;
-      const saved = gameEngine.setTargetFilter(nextFilter);
       try {
-        const installer = new PluginInstaller();
-        if (saved.mode === 'all') {
-          installer.installAll('auto');
-        } else if (saved.mode === 'custom') {
-          for (const t of saved.targets) {
-            if (t === 'powershell' || t === 'cmd' || t === 'bash' || t === 'zsh' || t === 'fish') {
-              installer.installAll(t);
+        if (picked.custom) {
+          const currentSet = new Set<TargetEnvironment>(current.targets);
+          const picks = await vscode.window.showQuickPick(
+            ALL_TARGETS.map(t => ({
+              label: t,
+              picked: currentSet.has(t)
+            })),
+            {
+              canPickMany: true,
+              placeHolder: 'Select active environments for VS POKECODE'
             }
-          }
+          );
+          if (!picks) return;
+          applyVsCodeFilter(picks.length === 0 ? ['none'] : picks.map(p => p.label));
+        } else if (picked.args) {
+          applyVsCodeFilter(picked.args);
         }
-      } catch (_) {}
-
-      vscode.window.showInformationMessage(
-        `VS POKECODE filter set to: ${formatTargetFilterSummary(saved)}`
-      );
+      } catch (err: any) {
+        vscode.window.showWarningMessage(err?.message || 'Failed to update filter');
+      }
     })
   );
 
@@ -289,16 +304,16 @@ export function activate(context: vscode.ExtensionContext) {
         vscode.ViewColumn.One,
         { enableScripts: true }
       );
-      const nonce = Math.random().toString(36).slice(2) + Date.now().toString(36);
+      const nonce = crypto.randomBytes(16).toString('hex');
       const summary = formatTargetFilterSummary(gameEngine.getTargetFilter());
       helpPanel.webview.html = buildHelpGuideHtml(summary, gameEngine.isActiveInVsCode(), nonce);
       helpPanel.webview.onDidReceiveMessage((msg: any) => {
         if (msg?.type === 'SET_FILTER' && Array.isArray(msg.payload?.args)) {
-          const next = parseTargetFilterArgs(msg.payload.args, gameEngine.getTargetFilter());
-          const saved = gameEngine.setTargetFilter(next);
-          vscode.window.showInformationMessage(
-            `VS POKECODE filter updated: ${formatTargetFilterSummary(saved)}`
-          );
+          try {
+            applyVsCodeFilter(msg.payload.args);
+          } catch (err: any) {
+            vscode.window.showWarningMessage(err?.message || 'Invalid filter target');
+          }
         } else if (msg?.type === 'OPEN_FILTER_PICKER') {
           vscode.commands.executeCommand('vs-pokecode.filterTargets');
         }

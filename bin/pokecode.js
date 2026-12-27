@@ -24,16 +24,91 @@ var __toESM = (mod, isNodeMode, target) => (target = mod != null ? __create(__ge
 ));
 
 // src/terminal/word-tracker.ts
-var fs3 = __toESM(require("fs"));
-var path3 = __toESM(require("path"));
+var fs4 = __toESM(require("fs"));
+var path4 = __toESM(require("path"));
 var os3 = __toESM(require("os"));
 var import_child_process = require("child_process");
+
+// src/storage/save-manager.ts
+var fs2 = __toESM(require("fs"));
+var path2 = __toESM(require("path"));
 
 // src/storage/file-system.ts
 var fs = __toESM(require("fs"));
 var path = __toESM(require("path"));
 var os = __toESM(require("os"));
 var crypto = __toESM(require("crypto"));
+var RETRYABLE_FS_CODES = /* @__PURE__ */ new Set(["EPERM", "EBUSY", "EACCES"]);
+var SLEEP_ARR = new Int32Array(new SharedArrayBuffer(4));
+function sleepSyncMs(ms) {
+  try {
+    Atomics.wait(SLEEP_ARR, 0, 0, ms);
+  } catch (_) {
+    const end = Date.now() + ms;
+    while (Date.now() < end) {
+    }
+  }
+}
+function atomicWriteJsonSync(targetPath, data) {
+  const dir = path.dirname(targetPath);
+  if (!fs.existsSync(dir)) {
+    fs.mkdirSync(dir, { recursive: true, mode: 493 });
+  }
+  const suffix = `${process.pid}.${Date.now()}.${Math.random().toString(36).slice(2, 6)}`;
+  const tempPath = `${targetPath}.${suffix}.tmp`;
+  const jsonStr = JSON.stringify(data, null, 2);
+  try {
+    fs.writeFileSync(tempPath, jsonStr, "utf-8");
+    let lastErr;
+    for (let attempt = 0; attempt < 8; attempt++) {
+      try {
+        fs.renameSync(tempPath, targetPath);
+        return;
+      } catch (err) {
+        lastErr = err;
+        if (!RETRYABLE_FS_CODES.has(err?.code) || attempt === 7) {
+          break;
+        }
+        sleepSyncMs(8 * (attempt + 1));
+      }
+    }
+    throw lastErr;
+  } catch (err) {
+    if (fs.existsSync(tempPath)) {
+      try {
+        fs.unlinkSync(tempPath);
+      } catch (_) {
+      }
+    }
+    throw new Error(`[PokeFS] Failed to atomic-write ${path.basename(targetPath)}: ${err}`);
+  }
+}
+function readJsonDetailedSync(targetPath) {
+  if (!fs.existsSync(targetPath)) {
+    return { status: "missing", data: null };
+  }
+  let lastErr;
+  for (let attempt = 0; attempt < 5; attempt++) {
+    try {
+      const raw = fs.readFileSync(targetPath, "utf-8");
+      if (!raw || raw.trim() === "") {
+        throw new SyntaxError("Empty JSON file");
+      }
+      return { status: "ok", data: JSON.parse(raw) };
+    } catch (err) {
+      if (err?.code === "ENOENT") {
+        return { status: "missing", data: null };
+      }
+      lastErr = err;
+      const retryable = RETRYABLE_FS_CODES.has(err?.code) || err instanceof SyntaxError;
+      if (!retryable || attempt === 4) {
+        break;
+      }
+      sleepSyncMs(10 * (attempt + 1));
+    }
+  }
+  return { status: "corrupt", data: null, error: lastErr };
+}
 var PokeFileSystem = class {
   baseDir;
   sessionsDir;
@@ -68,48 +143,37 @@ var PokeFileSystem = class {
       }
     }
   }
-  /**
-   * Atomic file writing with temp file swapping to prevent corruption
-   */
   atomicWriteJson(filename, data) {
-    const targetPath = path.join(this.baseDir, filename);
-    const suffix = `${process.pid}.${Date.now()}.${Math.random().toString(36).slice(2, 6)}`;
-    const tempPath = `${targetPath}.${suffix}.tmp`;
-    const jsonStr = JSON.stringify(data, null, 2);
-    try {
-      fs.writeFileSync(tempPath, jsonStr, "utf-8");
-      fs.renameSync(tempPath, targetPath);
-    } catch (err) {
-      try {
-        fs.writeFileSync(targetPath, jsonStr, "utf-8");
-      } catch (_) {
-        throw new Error(`[PokeFS] Failed to atomic-write ${filename}: ${err}`);
-      } finally {
-        if (fs.existsSync(tempPath)) {
-          try {
-            fs.unlinkSync(tempPath);
-          } catch (_) {
-          }
-        }
-      }
-    }
+    atomicWriteJsonSync(path.join(this.baseDir, filename), data);
+  }
+  readJsonDetailed(filename) {
+    return readJsonDetailedSync(path.join(this.baseDir, filename));
   }
   readJson(filename) {
-    const targetPath = path.join(this.baseDir, filename);
-    if (!fs.existsSync(targetPath)) {
-      return null;
+    const res = this.readJsonDetailed(filename);
+    if (res.status === "corrupt") {
+      console.error(`[PokeFS] Error reading JSON file ${filename}:`, res.error);
     }
-    try {
-      const raw = fs.readFileSync(targetPath, "utf-8");
-      return JSON.parse(raw);
-    } catch (err) {
-      console.error(`[PokeFS] Error reading JSON file ${filename}:`, err);
-      return null;
-    }
+    return res.data;
   }
-  /**
-   * Create an automated rotating backup with SHA-256 integrity hash
-   */
+  readLatestValidBackup(namePrefix) {
+    try {
+      if (!fs.existsSync(this.backupsDir)) return null;
+      const prefix = `backup_${namePrefix}_`;
+      const candidates = fs.readdirSync(this.backupsDir).filter((f) => f.startsWith(prefix) && f.endsWith(".json")).map((file) => ({
+        file,
+        time: fs.statSync(path.join(this.backupsDir, file)).mtimeMs
+      })).sort((a, b) => b.time - a.time);
+      for (const c of candidates) {
+        const res = readJsonDetailedSync(path.join(this.backupsDir, c.file));
+        if (res.status === "ok" && res.data) {
+          return res.data;
+        }
+      }
+    } catch (_) {
+    }
+    return null;
+  }
   createBackup(filename) {
     const sourcePath = path.join(this.baseDir, filename);
     if (!fs.existsSync(sourcePath)) {
@@ -129,9 +193,6 @@ var PokeFileSystem = class {
       return null;
     }
   }
-  /**
-   * Keep only the latest N backups
-   */
   pruneOldBackups(maxKeep) {
     try {
       const files = fs.readdirSync(this.backupsDir).map((file) => ({
@@ -146,18 +207,12 @@ var PokeFileSystem = class {
     } catch (e) {
     }
   }
-  /**
-   * Log typing session metrics
-   */
   logSession(sessionData) {
     const dateStr = (/* @__PURE__ */ new Date()).toISOString().split("T")[0];
     const sessionFile = path.join(this.sessionsDir, `session_${dateStr}.jsonl`);
     const line = JSON.stringify({ timestamp: Date.now(), ...sessionData }) + "\n";
     fs.appendFileSync(sessionFile, line, "utf-8");
   }
-  /**
-   * Export all trainer and game data to an external path
-   */
   exportData(targetFilePath, fullData) {
     const exportPayload = {
       exportVersion: "1.0.0",
@@ -166,9 +221,6 @@ var PokeFileSystem = class {
     };
     fs.writeFileSync(targetFilePath, JSON.stringify(exportPayload, null, 2), "utf-8");
   }
-  /**
-   * Import data from an exported file
-   */
   importData(sourceFilePath) {
     const raw = fs.readFileSync(sourceFilePath, "utf-8");
     const parsed = JSON.parse(raw);
@@ -705,11 +757,14 @@ function normalizeTargetFilter(raw) {
     return { mode: "all", targets: [...ALL_TARGETS] };
   }
   if (obj.mode === "custom" && Array.isArray(obj.targets)) {
+    if (obj.targets.length === 0) {
+      return { mode: "none", targets: [] };
+    }
     const clean = dedupeTargets(
       obj.targets.filter((t) => typeof t === "string" && VALID_TARGET_SET.has(t))
     );
     if (clean.length === 0) {
-      return { mode: "none", targets: [] };
+      return { mode: "all", targets: [...ALL_TARGETS] };
     }
     if (clean.length === ALL_TARGETS.length) {
       return { mode: "all", targets: [...ALL_TARGETS] };
@@ -730,7 +785,7 @@ function resolveAlias(token) {
 }
 function parseTargetFilterArgs(rawArgs, current) {
   const base = normalizeTargetFilter(current);
-  const tokens = rawArgs.flatMap((arg) => arg.split(",")).map((t) => t.trim()).filter(Boolean);
+  const tokens = rawArgs.flatMap((arg) => arg.split(/[,\s]+/)).map((t) => t.trim()).filter(Boolean);
   if (tokens.length === 0) {
     return base;
   }
@@ -788,15 +843,20 @@ function parseTargetFilterArgs(rawArgs, current) {
     }
   }
   const collected = [];
+  let hasAll = false;
   for (const tok of effectiveTokens) {
     const lower = tok.toLowerCase();
     if (lower === "all" || lower === "everything" || lower === "*") {
-      return { mode: "all", targets: [...ALL_TARGETS] };
+      hasAll = true;
+      continue;
     }
     if (lower === "none" || lower === "off" || lower === "pause") {
       throw new TargetFilterParseError('Cannot combine "none" with other targets.');
     }
     collected.push(...resolveAlias(tok));
+  }
+  if (hasAll) {
+    return { mode: "all", targets: [...ALL_TARGETS] };
   }
   const deduped = dedupeTargets(collected);
   if (deduped.length === ALL_TARGETS.length) {
@@ -806,32 +866,28 @@ function parseTargetFilterArgs(rawArgs, current) {
 }
 function detectTerminalContext(env = process.env, explicitShell) {
   const inVsCodeTerminal = (env.TERM_PROGRAM || "").toLowerCase() === "vscode";
-  const normalizedExplicit = (explicitShell || env.POKECODE_SHELL || "").trim().toLowerCase();
+  const normalizedExplicit = (explicitShell || "").trim().toLowerCase();
   if (normalizedExplicit === "powershell" || normalizedExplicit === "cmd" || normalizedExplicit === "bash" || normalizedExplicit === "zsh" || normalizedExplicit === "fish") {
     return { shell: normalizedExplicit, inVsCodeTerminal };
   }
   if (normalizedExplicit === "ps" || normalizedExplicit === "pwsh") {
     return { shell: "powershell", inVsCodeTerminal };
   }
+  if (env.ZSH_VERSION) return { shell: "zsh", inVsCodeTerminal };
+  if (env.FISH_VERSION) return { shell: "fish", inVsCodeTerminal };
+  if (env.BASH_VERSION || env.MSYSTEM) return { shell: "bash", inVsCodeTerminal };
+  if (env.PSExecutionPolicyPreference) return { shell: "powershell", inVsCodeTerminal };
+  const pokeShell = (env.POKECODE_SHELL || "").trim().toLowerCase();
+  if (pokeShell === "powershell" || pokeShell === "cmd" || pokeShell === "bash" || pokeShell === "zsh" || pokeShell === "fish") {
+    return { shell: pokeShell, inVsCodeTerminal };
+  }
   const shellEnv = (env.SHELL || "").toLowerCase();
-  if (env.ZSH_VERSION || shellEnv.includes("zsh")) {
-    return { shell: "zsh", inVsCodeTerminal };
-  }
-  if (env.FISH_VERSION || shellEnv.includes("fish")) {
-    return { shell: "fish", inVsCodeTerminal };
-  }
-  if (env.BASH_VERSION || env.MSYSTEM || shellEnv.includes("bash")) {
-    return { shell: "bash", inVsCodeTerminal };
-  }
-  if (env.PSExecutionPolicyPreference || env.POWERSHELL_DISTRIBUTION_CHANNEL) {
-    return { shell: "powershell", inVsCodeTerminal };
-  }
-  if (env.PROMPT !== void 0) {
-    return { shell: "cmd", inVsCodeTerminal };
-  }
-  if (process.platform === "win32" && env.PSModulePath) {
-    return { shell: "powershell", inVsCodeTerminal };
-  }
+  if (shellEnv.includes("zsh")) return { shell: "zsh", inVsCodeTerminal };
+  if (shellEnv.includes("fish")) return { shell: "fish", inVsCodeTerminal };
+  if (shellEnv.includes("bash")) return { shell: "bash", inVsCodeTerminal };
+  if (env.POWERSHELL_DISTRIBUTION_CHANNEL) return { shell: "powershell", inVsCodeTerminal };
+  if (env.PROMPT !== void 0) return { shell: "cmd", inVsCodeTerminal };
+  if (process.platform === "win32" && env.PSModulePath) return { shell: "powershell", inVsCodeTerminal };
   return { shell: "unknown", inVsCodeTerminal };
 }
 function isVsCodeExtensionAllowed(filter) {
@@ -871,12 +927,27 @@ var SaveManager = class {
     return this.fs;
   }
   /**
-   * Load or initialize trainer profile
+   * Load or initialize trainer profile (recovers from backup if trainer.json is corrupt)
    */
   loadTrainer() {
-    const raw = this.fs.readJson("trainer.json");
-    if (raw && raw.version) {
-      return this.migrateTrainer(raw);
+    const res = this.fs.readJsonDetailed("trainer.json");
+    if (res.status === "ok" && res.data && res.data.version) {
+      return this.migrateTrainer(res.data);
+    }
+    if (res.status === "corrupt" || res.status === "ok" && !res.data?.version) {
+      const recovered = this.fs.readLatestValidBackup("trainer");
+      if (recovered && recovered.version) {
+        const migrated = this.migrateTrainer(recovered);
+        this.fs.atomicWriteJson("trainer.json", migrated);
+        return migrated;
+      }
+      try {
+        const corruptPath = path2.join(this.fs.getBaseDir(), "trainer.json");
+        if (fs2.existsSync(corruptPath)) {
+          fs2.renameSync(corruptPath, `${corruptPath}.corrupt.${Date.now()}`);
+        }
+      } catch (_) {
+      }
     }
     return this.createNewTrainer();
   }
@@ -884,8 +955,9 @@ var SaveManager = class {
    * Load or initialize game settings
    */
   loadSettings() {
-    const raw = this.fs.readJson("settings.json");
-    if (raw) {
+    const res = this.fs.readJsonDetailed("settings.json");
+    if (res.status === "ok" && res.data) {
+      const raw = res.data;
       const normalized = normalizeTargetFilter(raw.targetFilter);
       const settings = {
         soundEnabled: raw.soundEnabled ?? true,
@@ -956,12 +1028,13 @@ var SaveManager = class {
     }
   }
   /**
-   * Read latest trainer from disk only if it exists and is newer than lastSyncedUpdatedAt.
+   * Read latest trainer from disk only if it exists and is newer than last known timestamp/mtime.
    */
-  readNewerTrainerFromDisk(lastSyncedUpdatedAt) {
-    const disk = this.fs.readJson("trainer.json");
-    if (disk && disk.version && (disk.updatedAt || 0) > lastSyncedUpdatedAt) {
-      return this.migrateTrainer(disk);
+  readNewerTrainerFromDisk(lastSyncedUpdatedAt, lastKnownMtimeMs = 0) {
+    const mtime = this.fs.getFileMtimeMs("trainer.json");
+    const res = this.fs.readJsonDetailed("trainer.json");
+    if (res.status === "ok" && res.data && res.data.version && ((res.data.updatedAt || 0) > lastSyncedUpdatedAt || mtime > 0 && mtime > lastKnownMtimeMs)) {
+      return this.migrateTrainer(res.data);
     }
     return null;
   }
@@ -1226,8 +1299,8 @@ var EvolutionEngine = class {
 };
 
 // src/terminal/ascii-renderer.ts
-var fs2 = __toESM(require("fs"));
-var path2 = __toESM(require("path"));
+var fs3 = __toESM(require("fs"));
+var path3 = __toESM(require("path"));
 var os2 = __toESM(require("os"));
 var zlib = __toESM(require("zlib"));
 var https = __toESM(require("https"));
@@ -1262,10 +1335,10 @@ var FG_SHADES_SHINY = [
   [254, 246, 204],
   [255, 254, 232]
 ];
-var CACHE_DIR = path2.join(os2.homedir(), ".pokecode", "cache", "images");
+var CACHE_DIR = path3.join(os2.homedir(), ".pokecode", "cache", "images");
 function ensureCacheDir() {
-  if (!fs2.existsSync(CACHE_DIR)) {
-    fs2.mkdirSync(CACHE_DIR, { recursive: true });
+  if (!fs3.existsSync(CACHE_DIR)) {
+    fs3.mkdirSync(CACHE_DIR, { recursive: true });
   }
 }
 function getImageUrls(speciesId, isShiny) {
@@ -2032,10 +2105,10 @@ function isNetworkDownError(err) {
 async function fetchPokemonImage(speciesId, isShiny = false) {
   ensureCacheDir();
   const cacheName = `${isShiny ? "shiny_" : ""}${speciesId}.png`;
-  const cachePath = path2.join(CACHE_DIR, cacheName);
-  if (fs2.existsSync(cachePath)) {
+  const cachePath = path3.join(CACHE_DIR, cacheName);
+  if (fs3.existsSync(cachePath)) {
     try {
-      const cached = fs2.readFileSync(cachePath);
+      const cached = fs3.readFileSync(cachePath);
       if (cached.length > 100) {
         return decodePng(cached);
       }
@@ -2052,7 +2125,7 @@ async function fetchPokemonImage(speciesId, isShiny = false) {
       const buf = await httpGetBuffer(url, 3200);
       const img = decodePng(buf);
       try {
-        fs2.writeFileSync(cachePath, buf);
+        fs3.writeFileSync(cachePath, buf);
       } catch (_) {
       }
       return img;
@@ -2530,13 +2603,13 @@ var WordTracker = class {
   evolutionEngine;
   activeSpawn = false;
   constructor(customBaseDir) {
-    this.pokeDir = customBaseDir || path3.join(os3.homedir(), ".pokecode");
-    if (!fs3.existsSync(this.pokeDir)) {
-      fs3.mkdirSync(this.pokeDir, { recursive: true });
+    this.pokeDir = customBaseDir || path4.join(os3.homedir(), ".pokecode");
+    if (!fs4.existsSync(this.pokeDir)) {
+      fs4.mkdirSync(this.pokeDir, { recursive: true });
     }
-    this.sessionFile = path3.join(this.pokeDir, "terminal_session.json");
-    this.activeFile = path3.join(this.pokeDir, "active_encounter.json");
-    this.spawnLockFile = path3.join(this.pokeDir, "spawn.lock");
+    this.sessionFile = path4.join(this.pokeDir, "terminal_session.json");
+    this.activeFile = path4.join(this.pokeDir, "active_encounter.json");
+    this.spawnLockFile = path4.join(this.pokeDir, "spawn.lock");
     this.saveManager = new SaveManager(customBaseDir);
     this.spawnEngine = new SpawnEngine();
     this.evolutionEngine = new EvolutionEngine();
@@ -2544,28 +2617,22 @@ var WordTracker = class {
   }
   atomicWriteJson(target, data) {
     try {
-      const tmp = `${target}.${process.pid}.${Date.now()}.tmp`;
-      fs3.writeFileSync(tmp, JSON.stringify(data, null, 2), "utf-8");
-      fs3.renameSync(tmp, target);
+      atomicWriteJsonSync(target, data);
     } catch (_) {
-      try {
-        fs3.writeFileSync(target, JSON.stringify(data, null, 2), "utf-8");
-      } catch (__) {
-      }
     }
   }
   acquireSpawnLock(staleMs = 1e4) {
     try {
-      const fd = fs3.openSync(this.spawnLockFile, "wx");
-      fs3.writeFileSync(fd, `${process.pid}:${Date.now()}`, "utf-8");
-      fs3.closeSync(fd);
+      const fd = fs4.openSync(this.spawnLockFile, "wx");
+      fs4.writeFileSync(fd, `${process.pid}:${Date.now()}`, "utf-8");
+      fs4.closeSync(fd);
       return true;
     } catch (err) {
       if (err?.code === "EEXIST") {
         try {
-          const stat = fs3.statSync(this.spawnLockFile);
+          const stat = fs4.statSync(this.spawnLockFile);
           if (Date.now() - stat.mtimeMs > staleMs) {
-            fs3.unlinkSync(this.spawnLockFile);
+            fs4.unlinkSync(this.spawnLockFile);
             return this.acquireSpawnLock(staleMs);
           }
         } catch (_) {
@@ -2576,16 +2643,16 @@ var WordTracker = class {
   }
   releaseSpawnLock() {
     try {
-      if (fs3.existsSync(this.spawnLockFile)) {
-        fs3.unlinkSync(this.spawnLockFile);
+      if (fs4.existsSync(this.spawnLockFile)) {
+        fs4.unlinkSync(this.spawnLockFile);
       }
     } catch (_) {
     }
   }
   loadSession() {
-    if (fs3.existsSync(this.sessionFile)) {
+    if (fs4.existsSync(this.sessionFile)) {
       try {
-        const raw = fs3.readFileSync(this.sessionFile, "utf-8");
+        const raw = fs4.readFileSync(this.sessionFile, "utf-8");
         return JSON.parse(raw);
       } catch (_) {
       }
@@ -2604,9 +2671,9 @@ var WordTracker = class {
     this.atomicWriteJson(this.sessionFile, this.session);
   }
   getActiveEncounter() {
-    if (!fs3.existsSync(this.activeFile)) return null;
+    if (!fs4.existsSync(this.activeFile)) return null;
     try {
-      const raw = fs3.readFileSync(this.activeFile, "utf-8");
+      const raw = fs4.readFileSync(this.activeFile, "utf-8");
       const enc = JSON.parse(raw);
       if (!enc || !enc.species || Date.now() >= enc.expiresAt) {
         this.clearActiveEncounter();
@@ -2623,8 +2690,8 @@ var WordTracker = class {
   }
   clearActiveEncounter() {
     try {
-      if (fs3.existsSync(this.activeFile)) {
-        fs3.unlinkSync(this.activeFile);
+      if (fs4.existsSync(this.activeFile)) {
+        fs4.unlinkSync(this.activeFile);
       }
     } catch (_) {
     }
@@ -3110,8 +3177,8 @@ ${dim}Another encounter is spawning right now. Try again in a moment.${reset}
 };
 
 // src/terminal/plugin-installer.ts
-var fs4 = __toESM(require("fs"));
-var path4 = __toESM(require("path"));
+var fs5 = __toESM(require("fs"));
+var path5 = __toESM(require("path"));
 var os4 = __toESM(require("os"));
 var import_child_process2 = require("child_process");
 var FENCE_START = "# >>> VS POKECODE >>>";
@@ -3139,26 +3206,26 @@ var PluginInstaller = class {
   zshrcFile;
   constructor(options = {}) {
     this.homeDir = options.homeDir || os4.homedir();
-    this.localAppData = options.localAppData || process.env.LOCALAPPDATA || path4.join(this.homeDir, "AppData", "Local");
+    this.localAppData = options.localAppData || process.env.LOCALAPPDATA || path5.join(this.homeDir, "AppData", "Local");
     this.platform = options.platform || process.platform;
     this.skipRegistry = options.skipRegistry ?? false;
     this.hasGitBashOverride = options.hasGitBash;
     this.hasPwshOverride = options.hasPwsh;
-    this.pokeDir = path4.join(this.homeDir, ".pokecode");
-    this.psPluginFile = path4.join(this.pokeDir, "pokecode.plugin.ps1");
-    this.cmdPluginFile = path4.join(this.pokeDir, "pokecode.plugin.cmd");
-    this.clinkPluginFile = path4.join(this.pokeDir, "pokecode.clink.lua");
-    this.bashPluginFile = path4.join(this.pokeDir, "pokecode.plugin.bash");
-    this.zshPluginFile = path4.join(this.pokeDir, "pokecode.plugin.zsh");
-    this.fishPluginFile = path4.join(this.homeDir, ".config", "fish", "conf.d", "pokecode.fish");
-    this.ps5ProfileFile = path4.join(this.homeDir, "Documents", "WindowsPowerShell", "Microsoft.PowerShell_profile.ps1");
-    this.ps7ProfileFile = path4.join(this.homeDir, "Documents", "PowerShell", "Microsoft.PowerShell_profile.ps1");
-    this.psUnixProfileFile = path4.join(this.homeDir, ".config", "powershell", "Microsoft.PowerShell_profile.ps1");
-    this.bashrcFile = path4.join(this.homeDir, ".bashrc");
-    this.bashProfileFile = path4.join(this.homeDir, ".bash_profile");
-    this.zshrcFile = path4.join(this.homeDir, ".zshrc");
-    if (!fs4.existsSync(this.pokeDir)) {
-      fs4.mkdirSync(this.pokeDir, { recursive: true });
+    this.pokeDir = path5.join(this.homeDir, ".pokecode");
+    this.psPluginFile = path5.join(this.pokeDir, "pokecode.plugin.ps1");
+    this.cmdPluginFile = path5.join(this.pokeDir, "pokecode.plugin.cmd");
+    this.clinkPluginFile = path5.join(this.pokeDir, "pokecode.clink.lua");
+    this.bashPluginFile = path5.join(this.pokeDir, "pokecode.plugin.bash");
+    this.zshPluginFile = path5.join(this.pokeDir, "pokecode.plugin.zsh");
+    this.fishPluginFile = path5.join(this.homeDir, ".config", "fish", "conf.d", "pokecode.fish");
+    this.ps5ProfileFile = path5.join(this.homeDir, "Documents", "WindowsPowerShell", "Microsoft.PowerShell_profile.ps1");
+    this.ps7ProfileFile = path5.join(this.homeDir, "Documents", "PowerShell", "Microsoft.PowerShell_profile.ps1");
+    this.psUnixProfileFile = path5.join(this.homeDir, ".config", "powershell", "Microsoft.PowerShell_profile.ps1");
+    this.bashrcFile = path5.join(this.homeDir, ".bashrc");
+    this.bashProfileFile = path5.join(this.homeDir, ".bash_profile");
+    this.zshrcFile = path5.join(this.homeDir, ".zshrc");
+    if (!fs5.existsSync(this.pokeDir)) {
+      fs5.mkdirSync(this.pokeDir, { recursive: true });
     }
   }
   get isWindows() {
@@ -3167,11 +3234,11 @@ var PluginInstaller = class {
   hasGitBash() {
     if (this.hasGitBashOverride !== void 0) return this.hasGitBashOverride;
     if (!this.isWindows) return false;
-    return fs4.existsSync("C:\\Program Files\\Git\\bin\\bash.exe") || fs4.existsSync("C:\\Program Files (x86)\\Git\\bin\\bash.exe");
+    return fs5.existsSync("C:\\Program Files\\Git\\bin\\bash.exe") || fs5.existsSync("C:\\Program Files (x86)\\Git\\bin\\bash.exe");
   }
   hasPwsh() {
     if (this.hasPwshOverride !== void 0) return this.hasPwshOverride;
-    if (fs4.existsSync(this.ps7ProfileFile)) return true;
+    if (fs5.existsSync(this.ps7ProfileFile)) return true;
     try {
       const cmd = this.isWindows ? "where.exe" : "which";
       (0, import_child_process2.execFileSync)(cmd, ["pwsh"], { stdio: "ignore" });
@@ -3181,11 +3248,11 @@ var PluginInstaller = class {
     }
   }
   upsertFencedBlock(filePath, bodyLines) {
-    const dir = path4.dirname(filePath);
-    if (!fs4.existsSync(dir)) {
-      fs4.mkdirSync(dir, { recursive: true });
+    const dir = path5.dirname(filePath);
+    if (!fs5.existsSync(dir)) {
+      fs5.mkdirSync(dir, { recursive: true });
     }
-    const existing = fs4.existsSync(filePath) ? fs4.readFileSync(filePath, "utf-8") : "";
+    const existing = fs5.existsSync(filePath) ? fs5.readFileSync(filePath, "utf-8") : "";
     const block = `${FENCE_START}
 ${bodyLines.join("\n")}
 ${FENCE_END}
@@ -3195,25 +3262,25 @@ ${FENCE_END}
       const replaced = existing.replace(fenceRegex, `
 ${block}`);
       if (replaced !== existing) {
-        fs4.writeFileSync(filePath, replaced.trimStart(), "utf-8");
+        fs5.writeFileSync(filePath, replaced.trimStart(), "utf-8");
         return true;
       }
       return false;
     }
     const sep = existing.length > 0 && !existing.endsWith("\n") ? "\n\n" : existing.length > 0 ? "\n" : "";
-    fs4.writeFileSync(filePath, `${existing}${sep}${block}`, "utf-8");
+    fs5.writeFileSync(filePath, `${existing}${sep}${block}`, "utf-8");
     return true;
   }
   removeFencedBlock(filePath, legacyPattern) {
-    if (!fs4.existsSync(filePath)) return;
-    let content = fs4.readFileSync(filePath, "utf-8");
+    if (!fs5.existsSync(filePath)) return;
+    let content = fs5.readFileSync(filePath, "utf-8");
     const fenceRegex = new RegExp(`\\r?\\n?${escapeRegex(FENCE_START)}[\\s\\S]*?${escapeRegex(FENCE_END)}\\r?\\n?`, "g");
     content = content.replace(fenceRegex, "\n");
     if (legacyPattern) {
       content = content.replace(legacyPattern, "\n");
     }
     content = content.replace(/\n{3,}/g, "\n\n");
-    fs4.writeFileSync(filePath, content.trimStart(), "utf-8");
+    fs5.writeFileSync(filePath, content.trimStart(), "utf-8");
   }
   generatePowerShellPluginScript() {
     const psContent = `# VS POKECODE Shell Plugin (PowerShell)
@@ -3221,9 +3288,13 @@ ${block}`);
 
 $env:POKECODE_SHELL = 'powershell'
 
-foreach ($pkBin in @((Join-Path $env:APPDATA 'npm'), (Join-Path $HOME '.local\\bin'))) {
-  if ((Test-Path $pkBin) -and ($env:PATH -notlike "*$pkBin*")) {
-    $env:PATH = "$pkBin;$env:PATH"
+$pkBins = @((Join-Path $HOME '.local\\bin'))
+if ($env:APPDATA) {
+  $pkBins = @((Join-Path $env:APPDATA 'npm')) + $pkBins
+}
+foreach ($pkBin in $pkBins) {
+  if ($pkBin -and (Test-Path $pkBin) -and ($env:PATH -notlike "*$pkBin*")) {
+    $env:PATH = "$pkBin$([System.IO.Path]::PathSeparator)$env:PATH"
   }
 }
 
@@ -3247,9 +3318,13 @@ function global:prompt {
     $pkHist = Get-History -Count 1 -ErrorAction SilentlyContinue
     if ($pkHist -and ($pkHist.Id -gt $global:_POKECODE_LAST_HIST_ID)) {
       $global:_POKECODE_LAST_HIST_ID = $pkHist.Id
-      $pkCmd = Get-Command pokecode -ErrorAction SilentlyContinue
-      if ($pkCmd) {
-        & $pkCmd.Source hook --shell=powershell "$($pkHist.CommandLine)"
+      $pkLine = "$($pkHist.CommandLine)".Trim()
+      if ($pkLine -and ($pkLine -notmatch '^(pokecode|_pokecode)(\\s|$)')) {
+        $pkCmd = Get-Command pokecode -ErrorAction SilentlyContinue
+        if ($pkCmd) {
+          $pkB64 = [Convert]::ToBase64String([System.Text.Encoding]::UTF8.GetBytes($pkLine))
+          & $pkCmd.Source hook --shell=powershell "--b64=$pkB64"
+        }
       }
     }
   } catch {
@@ -3262,33 +3337,50 @@ function global:prompt {
   }
 }
 `;
-    fs4.writeFileSync(this.psPluginFile, psContent, "utf-8");
+    fs5.writeFileSync(this.psPluginFile, psContent, "utf-8");
   }
   generateCmdPluginScripts() {
     const cmdContent = `@echo off
 if "%POKECODE_NO_AUTORUN%"=="1" goto :eof
 setlocal EnableDelayedExpansion
 set "_pk_cl=!CMDCMDLINE!"
+set "_pk_sp= !_pk_cl:"= ! "
 set "_pk_skip=0"
-if not "!_pk_cl: /c=!"=="!_pk_cl!" set "_pk_skip=1"
-if not "!_pk_cl: /r=!"=="!_pk_cl!" set "_pk_skip=1"
-if "!_pk_skip!"=="1" (
-  endlocal
-  goto :eof
-)
+if not "!_pk_sp: /c =!"=="!_pk_sp!" set "_pk_skip=1"
+if not "!_pk_sp: /r =!"=="!_pk_sp!" set "_pk_skip=1"
+if "!_pk_skip!"=="1" goto :_pk_done_skip
 endlocal
 set "POKECODE_SHELL=cmd"
-if exist "%APPDATA%\\npm" (
-  echo ;%PATH%; | findstr /I /C:";%APPDATA%\\npm;" >nul 2>&1 || set "PATH=%APPDATA%\\npm;%PATH%"
+if defined APPDATA call :_pk_add_path "%APPDATA%\\npm"
+if defined USERPROFILE call :_pk_add_path "%USERPROFILE%\\.local\\bin"
+goto :eof
+
+:_pk_done_skip
+endlocal
+goto :eof
+
+:_pk_add_path
+if "%~1"=="" goto :eof
+if not exist "%~1" goto :eof
+setlocal EnableDelayedExpansion
+set "_pk_hay=;!PATH!;"
+if "!_pk_hay:;%~1;=!"=="!_pk_hay!" (
+  endlocal & set "PATH=%~1;%PATH%"
+) else (
+  endlocal
 )
-if exist "%USERPROFILE%\\.local\\bin" (
-  echo ;%PATH%; | findstr /I /C:";%USERPROFILE%\\.local\\bin;" >nul 2>&1 || set "PATH=%USERPROFILE%\\.local\\bin;%PATH%"
-)
+goto :eof
 `;
-    fs4.writeFileSync(this.cmdPluginFile, cmdContent, "utf-8");
+    fs5.writeFileSync(this.cmdPluginFile, cmdContent, "utf-8");
     const luaContent = `-- VS POKECODE Clink Hook for Windows CMD
 -- Automatically tracks commands typed in cmd.exe when Clink is installed.
 if not clink then return end
+
+local function hex_encode(str)
+  return (str:gsub(".", function(c)
+    return string.format("%02x", string.byte(c))
+  end))
+end
 
 local function pokecode_onendedit(line)
   if not line or line == "" then return end
@@ -3298,15 +3390,14 @@ local function pokecode_onendedit(line)
   if lower:sub(1, 8) == "pokecode" or lower:sub(1, 9) == "_pokecode" then
     return
   end
-  local escaped = trimmed:gsub('"', '\\"')
-  os.execute('pokecode hook --shell=cmd "' .. escaped .. '"')
+  os.execute("pokecode hook --shell=cmd --hex=" .. hex_encode(trimmed))
 end
 
 if clink.onendedit then
   clink.onendedit(pokecode_onendedit)
 end
 `;
-    fs4.writeFileSync(this.clinkPluginFile, luaContent, "utf-8");
+    fs5.writeFileSync(this.clinkPluginFile, luaContent, "utf-8");
   }
   generatePluginScript() {
     const bashContent = `# VS POKECODE Shell Plugin (bash)
@@ -3355,7 +3446,7 @@ if [ -n "\${BASH_VERSION:-}" ]; then
   fi
 fi
 `;
-    fs4.writeFileSync(this.bashPluginFile, bashContent, "utf-8");
+    fs5.writeFileSync(this.bashPluginFile, bashContent, "utf-8");
   }
   generateZshPluginScript() {
     const zshContent = `# VS POKECODE Shell Plugin (zsh)
@@ -3389,12 +3480,12 @@ autoload -Uz add-zsh-hook 2>/dev/null && {
   add-zsh-hook precmd _pokecode_precmd
 }
 `;
-    fs4.writeFileSync(this.zshPluginFile, zshContent, "utf-8");
+    fs5.writeFileSync(this.zshPluginFile, zshContent, "utf-8");
   }
   generateFishPluginScript() {
-    const fishDir = path4.dirname(this.fishPluginFile);
-    if (!fs4.existsSync(fishDir)) {
-      fs4.mkdirSync(fishDir, { recursive: true });
+    const fishDir = path5.dirname(this.fishPluginFile);
+    if (!fs5.existsSync(fishDir)) {
+      fs5.mkdirSync(fishDir, { recursive: true });
     }
     const fishContent = `# VS POKECODE Shell Plugin (fish)
 # Spawns wild Pokemon directly in your terminal every 8 words typed!
@@ -3414,17 +3505,17 @@ function _pokecode_postexec --on-event fish_postexec
   return $_pk_exit
 end
 `;
-    fs4.writeFileSync(this.fishPluginFile, fishContent, "utf-8");
+    fs5.writeFileSync(this.fishPluginFile, fishContent, "utf-8");
   }
   installToPowerShell(force = false) {
     this.generatePowerShellPluginScript();
     const targets = [];
     if (this.isWindows) {
       targets.push(this.ps5ProfileFile);
-      if (this.hasPwsh() || fs4.existsSync(this.ps7ProfileFile)) {
+      if (this.hasPwsh() || fs5.existsSync(this.ps7ProfileFile)) {
         targets.push(this.ps7ProfileFile);
       }
-    } else if (force || this.hasPwsh() || fs4.existsSync(this.psUnixProfileFile)) {
+    } else if (force || this.hasPwsh() || fs5.existsSync(this.psUnixProfileFile)) {
       targets.push(this.psUnixProfileFile);
     }
     if (targets.length === 0) return false;
@@ -3454,16 +3545,54 @@ end
       return null;
     }
   }
+  /**
+   * Remove pokecode's AutoRun segment while preserving quotes, `&&`, `||`, and `&` operators on existing commands.
+   */
   stripPokecodeFromAutoRun(current) {
-    if (!current) return "";
-    return current.split(/\s*&\s*/).map((s) => s.trim()).filter((s) => s.length > 0 && !s.toLowerCase().includes("pokecode.plugin.cmd")).join(" & ");
+    if (!current || !current.trim()) return "";
+    const parts = [];
+    let buf = "";
+    let inQuotes = false;
+    for (let i = 0; i < current.length; i++) {
+      const ch = current[i];
+      if (ch === '"') {
+        inQuotes = !inQuotes;
+        buf += ch;
+        continue;
+      }
+      if (!inQuotes && (ch === "&" || ch === "|")) {
+        const next = current[i + 1];
+        const op = next === ch ? ch + next : ch;
+        if (op.length === 2) i++;
+        parts.push({ cmd: buf.trim(), opAfter: op });
+        buf = "";
+        continue;
+      }
+      buf += ch;
+    }
+    if (buf.trim().length > 0 || parts.length === 0) {
+      parts.push({ cmd: buf.trim(), opAfter: "" });
+    }
+    const kept = parts.filter(
+      (p) => p.cmd.length > 0 && !p.cmd.toLowerCase().includes("pokecode.plugin.cmd")
+    );
+    if (kept.length === 0) return "";
+    let out = "";
+    for (let i = 0; i < kept.length; i++) {
+      out += kept[i].cmd;
+      if (i < kept.length - 1) {
+        const op = kept[i].opAfter || "&";
+        out += ` ${op} `;
+      }
+    }
+    return out.trim();
   }
   installToCmd() {
     if (!this.isWindows) return false;
     this.generateCmdPluginScripts();
-    const clinkDir = path4.join(this.localAppData, "clink");
-    if (fs4.existsSync(clinkDir)) {
-      fs4.copyFileSync(this.clinkPluginFile, path4.join(clinkDir, "pokecode.lua"));
+    const clinkDir = path5.join(this.localAppData, "clink");
+    if (fs5.existsSync(clinkDir)) {
+      fs5.copyFileSync(this.clinkPluginFile, path5.join(clinkDir, "pokecode.lua"));
     }
     if (!this.skipRegistry) {
       const existing = this.readCmdAutoRun();
@@ -3485,15 +3614,15 @@ end
     this.generatePluginScript();
     const userShell = (process.env.SHELL || "").toLowerCase();
     const shouldCreate = force || userShell.includes("bash") || this.hasGitBash();
-    if (!fs4.existsSync(this.bashrcFile)) {
+    if (!fs5.existsSync(this.bashrcFile)) {
       if (!shouldCreate) return false;
-      fs4.writeFileSync(this.bashrcFile, "", "utf-8");
+      fs5.writeFileSync(this.bashrcFile, "", "utf-8");
     }
     this.upsertFencedBlock(this.bashrcFile, [
       '[ -f "$HOME/.pokecode/pokecode.plugin.bash" ] && source "$HOME/.pokecode/pokecode.plugin.bash"'
     ]);
-    if (this.isWindows || fs4.existsSync(this.bashProfileFile)) {
-      const bpExisting = fs4.existsSync(this.bashProfileFile) ? fs4.readFileSync(this.bashProfileFile, "utf-8") : "";
+    if (this.isWindows || fs5.existsSync(this.bashProfileFile)) {
+      const bpExisting = fs5.existsSync(this.bashProfileFile) ? fs5.readFileSync(this.bashProfileFile, "utf-8") : "";
       if (!bpExisting.includes(".bashrc")) {
         this.upsertFencedBlock(this.bashProfileFile, [
           '[ -f "$HOME/.bashrc" ] && . "$HOME/.bashrc"'
@@ -3505,9 +3634,9 @@ end
   installToZshrc(force = false) {
     this.generateZshPluginScript();
     const userShell = (process.env.SHELL || "").toLowerCase();
-    if (!fs4.existsSync(this.zshrcFile)) {
+    if (!fs5.existsSync(this.zshrcFile)) {
       if (!force && !userShell.includes("zsh")) return false;
-      fs4.writeFileSync(this.zshrcFile, "", "utf-8");
+      fs5.writeFileSync(this.zshrcFile, "", "utf-8");
     }
     this.upsertFencedBlock(this.zshrcFile, [
       '[ -f "$HOME/.pokecode/pokecode.plugin.zsh" ] && source "$HOME/.pokecode/pokecode.plugin.zsh"'
@@ -3516,8 +3645,8 @@ end
   }
   installToFish(force = false) {
     const userShell = (process.env.SHELL || "").toLowerCase();
-    const fishConfigDir = path4.join(this.homeDir, ".config", "fish");
-    if (!force && !fs4.existsSync(fishConfigDir) && !userShell.includes("fish")) {
+    const fishConfigDir = path5.join(this.homeDir, ".config", "fish");
+    if (!force && !fs5.existsSync(fishConfigDir) && !userShell.includes("fish")) {
       return false;
     }
     this.generateFishPluginScript();
@@ -3532,11 +3661,11 @@ end
     const skipped = [];
     const pluginFiles = [];
     const userShell = (process.env.SHELL || "").toLowerCase();
-    const tryPs = target === "powershell" || target === "auto" && (this.isWindows || this.hasPwsh() || fs4.existsSync(this.psUnixProfileFile));
+    const tryPs = target === "powershell" || target === "auto" && (this.isWindows || this.hasPwsh() || fs5.existsSync(this.psUnixProfileFile));
     const tryCmd = target === "cmd" || target === "auto" && this.isWindows;
-    const tryBash = target === "bash" || target === "auto" && (fs4.existsSync(this.bashrcFile) || userShell.includes("bash") || this.hasGitBash());
-    const tryZsh = target === "zsh" || target === "auto" && (fs4.existsSync(this.zshrcFile) || userShell.includes("zsh"));
-    const tryFish = target === "fish" || target === "auto" && (fs4.existsSync(path4.join(this.homeDir, ".config", "fish")) || userShell.includes("fish"));
+    const tryBash = target === "bash" || target === "auto" && (fs5.existsSync(this.bashrcFile) || userShell.includes("bash") || this.hasGitBash());
+    const tryZsh = target === "zsh" || target === "auto" && (fs5.existsSync(this.zshrcFile) || userShell.includes("zsh"));
+    const tryFish = target === "fish" || target === "auto" && (fs5.existsSync(path5.join(this.homeDir, ".config", "fish")) || userShell.includes("fish"));
     if (tryPs) {
       this.installToPowerShell(target === "powershell");
       installed.push("powershell");
@@ -3583,13 +3712,21 @@ end
       this.removeFencedBlock(this.ps5ProfileFile);
       this.removeFencedBlock(this.ps7ProfileFile);
       this.removeFencedBlock(this.psUnixProfileFile);
+      if (fs5.existsSync(this.psPluginFile)) {
+        try {
+          fs5.unlinkSync(this.psPluginFile);
+        } catch (_) {
+        }
+      }
     }
     if (removeCmd) {
-      const clinkTarget = path4.join(this.localAppData, "clink", "pokecode.lua");
-      if (fs4.existsSync(clinkTarget)) {
-        try {
-          fs4.unlinkSync(clinkTarget);
-        } catch (_) {
+      const clinkTarget = path5.join(this.localAppData, "clink", "pokecode.lua");
+      for (const f of [clinkTarget, this.clinkPluginFile, this.cmdPluginFile]) {
+        if (fs5.existsSync(f)) {
+          try {
+            fs5.unlinkSync(f);
+          } catch (_) {
+          }
         }
       }
       if (this.isWindows && !this.skipRegistry) {
@@ -3611,16 +3748,28 @@ end
         /\n?# VS POKECODE Terminal Plugin[^\n]*\n[^\n]*pokecode\.plugin\.bash"[^\n]*\n?/g
       );
       this.removeFencedBlock(this.bashProfileFile);
+      if (fs5.existsSync(this.bashPluginFile)) {
+        try {
+          fs5.unlinkSync(this.bashPluginFile);
+        } catch (_) {
+        }
+      }
     }
     if (removeZsh) {
       this.removeFencedBlock(
         this.zshrcFile,
         /\n?# VS POKECODE Terminal Plugin[^\n]*\n[^\n]*pokecode\.plugin\.zsh"[^\n]*\n?/g
       );
+      if (fs5.existsSync(this.zshPluginFile)) {
+        try {
+          fs5.unlinkSync(this.zshPluginFile);
+        } catch (_) {
+        }
+      }
     }
-    if (removeFish && fs4.existsSync(this.fishPluginFile)) {
+    if (removeFish && fs5.existsSync(this.fishPluginFile)) {
       try {
-        fs4.unlinkSync(this.fishPluginFile);
+        fs5.unlinkSync(this.fishPluginFile);
       } catch (_) {
       }
     }
@@ -3629,20 +3778,20 @@ end
     this.uninstallAll();
   }
   getStatus() {
-    const hasPs = [this.ps5ProfileFile, this.ps7ProfileFile, this.psUnixProfileFile].some(
-      (p) => fs4.existsSync(p) && fs4.readFileSync(p, "utf-8").includes("pokecode.plugin.ps1")
+    const hasPs = fs5.existsSync(this.psPluginFile) && [this.ps5ProfileFile, this.ps7ProfileFile, this.psUnixProfileFile].some(
+      (p) => fs5.existsSync(p) && fs5.readFileSync(p, "utf-8").includes("pokecode.plugin.ps1")
     );
-    const hasCmdFile = fs4.existsSync(this.cmdPluginFile);
-    const hasClink = fs4.existsSync(path4.join(this.localAppData, "clink", "pokecode.lua"));
+    const hasCmdFile = fs5.existsSync(this.cmdPluginFile);
+    const hasClink = fs5.existsSync(path5.join(this.localAppData, "clink", "pokecode.lua"));
     let hasCmdReg = false;
     if (this.isWindows && !this.skipRegistry) {
       const regVal = this.readCmdAutoRun();
       hasCmdReg = Boolean(regVal && regVal.toLowerCase().includes("pokecode.plugin.cmd"));
     }
     const hasCmd = this.skipRegistry ? hasCmdFile : hasCmdFile && (hasCmdReg || hasClink);
-    const hasBash = fs4.existsSync(this.bashrcFile) && fs4.readFileSync(this.bashrcFile, "utf-8").includes("pokecode.plugin.bash");
-    const hasZsh = fs4.existsSync(this.zshrcFile) && fs4.readFileSync(this.zshrcFile, "utf-8").includes("pokecode.plugin.zsh");
-    const hasFish = fs4.existsSync(this.fishPluginFile);
+    const hasBash = fs5.existsSync(this.bashPluginFile) && fs5.existsSync(this.bashrcFile) && fs5.readFileSync(this.bashrcFile, "utf-8").includes("pokecode.plugin.bash");
+    const hasZsh = fs5.existsSync(this.zshPluginFile) && fs5.existsSync(this.zshrcFile) && fs5.readFileSync(this.zshrcFile, "utf-8").includes("pokecode.plugin.zsh");
+    const hasFish = fs5.existsSync(this.fishPluginFile);
     return {
       powershell: hasPs,
       cmd: hasCmd,
@@ -3652,7 +3801,7 @@ end
     };
   }
   isClinkInstalled() {
-    return fs4.existsSync(path4.join(this.localAppData, "clink", "pokecode.lua"));
+    return fs5.existsSync(path5.join(this.localAppData, "clink", "pokecode.lua"));
   }
 };
 function escapeRegex(s) {
@@ -3804,14 +3953,22 @@ ${C2.bold}${C2.cyan}VS POKECODE TARGET FILTER${C2.reset}`);
   try {
     const nextFilter = parseTargetFilterArgs(rawArgs, current);
     const saved = tracker.setFilter(nextFilter);
-    if (saved.mode === "all") {
-      installer.installAll("auto");
-    } else if (saved.mode === "custom") {
-      for (const t of saved.targets) {
-        if (t === "powershell" || t === "cmd" || t === "bash" || t === "zsh" || t === "fish") {
-          installer.installAll(t);
+    try {
+      const currentStatus = installer.getStatus();
+      if (saved.mode === "all") {
+        if (!currentStatus.powershell || !currentStatus.cmd && process.platform === "win32" || !currentStatus.bash) {
+          installer.installAll("auto");
+        }
+      } else if (saved.mode === "custom") {
+        for (const t of saved.targets) {
+          if ((t === "powershell" || t === "cmd" || t === "bash" || t === "zsh" || t === "fish") && !currentStatus[t]) {
+            if (t === "fish" && process.platform === "win32") continue;
+            if (t === "cmd" && process.platform !== "win32") continue;
+            installer.installAll(t);
+          }
         }
       }
+    } catch (_) {
     }
     const summary = formatTargetFilterSummary(saved);
     console.log(`${C2.green}${C2.bold}VS POKECODE filter updated!${C2.reset}`);
@@ -4110,6 +4267,58 @@ function runFleeCommand(tracker) {
 }
 
 // src/terminal/interactive-watcher.ts
+async function processWatcherLine(line, tracker, installer, contextOverride) {
+  const trimmed = line.trim();
+  if (trimmed.length === 0) return;
+  const parts = trimmed.split(/\s+/);
+  const head = parts[0].toLowerCase();
+  const rest = parts.slice(1);
+  if (head === "catch" || head === "throw" || head === "ball") {
+    await runCatchCommand(tracker, rest[0]);
+  } else if (head === "berry" || head === "feed") {
+    runBerryCommand(tracker, rest[0]);
+  } else if (head === "flee" || head === "run") {
+    runFleeCommand(tracker);
+  } else if (head === "spawn") {
+    await tracker.triggerTerminalSpawn(true);
+  } else if (head === "dex" || head === "pokedex") {
+    await runDexCommand(rest);
+  } else if (head === "search" || head === "find" || head === "lookup") {
+    await runSearchCommand(rest);
+  } else if (head === "filter" || head === "only") {
+    const isHelpOnly = head === "only" && rest.length === 1 && ["help", "--help", "-h"].includes(rest[0].toLowerCase());
+    if (isHelpOnly) {
+      printHelp("", "filter");
+    } else {
+      runFilterCommand(head === "only" && rest.length > 0 ? ["only", ...rest] : rest, installer, tracker);
+    }
+  } else if (head === "stats") {
+    printStats();
+  } else if (head === "help" || head === "?") {
+    printHelp("", rest.join(" "));
+  } else {
+    const ctx = detectTerminalContext(contextOverride?.env ?? process.env, contextOverride?.shell);
+    const filter = tracker.getFilter();
+    if (!isTerminalAllowed(filter, ctx)) {
+      console.log(`${C2.yellow}Filtered out in current shell (${ctx.shell}) \u2014 run 'filter all' to resume word tracking.${C2.reset}`);
+      return;
+    }
+    const words = parts.filter((w) => w.length > 0);
+    const session = tracker.getSession();
+    const currentWords = session.wordsTyped;
+    const target = session.targetWords || 8;
+    const cd = tracker.getCooldownStatus();
+    const active = tracker.getActiveEncounter();
+    let suffix = "";
+    if (active) {
+      suffix = ` (Wild ${active.species.name} waiting \u2014 type 'catch', 'berry', or 'flee')`;
+    } else if (currentWords + words.length >= target && cd.spawnReadyInSec > 0) {
+      suffix = ` (Spawn cooldown: ${cd.spawnReadyInSec}s)`;
+    }
+    console.log(`${C2.dim}Typed ${words.length} words. Progress: [${(currentWords + words.length) % target}/${target} words]${suffix}${C2.reset}`);
+    await tracker.processInput(line, contextOverride);
+  }
+}
 function startInteractiveWatcher() {
   const tracker = new WordTracker();
   const installer = new PluginInstaller();
@@ -4146,45 +4355,7 @@ ${C2.bold}${C2.cyan}\u2554\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550
       return;
     }
     queue = queue.then(async () => {
-      if (trimmed.length > 0) {
-        const parts = trimmed.split(/\s+/);
-        const head = parts[0].toLowerCase();
-        const rest = parts.slice(1);
-        if (head === "catch" || head === "throw" || head === "ball") {
-          await runCatchCommand(tracker, rest[0]);
-        } else if (head === "berry" || head === "feed") {
-          runBerryCommand(tracker, rest[0]);
-        } else if (head === "flee" || head === "run") {
-          runFleeCommand(tracker);
-        } else if (head === "spawn") {
-          await tracker.triggerTerminalSpawn(true);
-        } else if (head === "dex" || head === "pokedex") {
-          await runDexCommand(rest);
-        } else if (head === "search" || head === "find" || head === "lookup") {
-          await runSearchCommand(rest);
-        } else if (head === "filter" || head === "only") {
-          runFilterCommand(head === "only" && rest.length > 0 ? ["only", ...rest] : rest, installer, tracker);
-        } else if (head === "stats") {
-          printStats();
-        } else if (head === "help" || head === "?") {
-          printHelp("", rest.join(" "));
-        } else {
-          const words = parts.filter((w) => w.length > 0);
-          const session = tracker.getSession();
-          const currentWords = session.wordsTyped;
-          const target = session.targetWords || 8;
-          const cd = tracker.getCooldownStatus();
-          const active = tracker.getActiveEncounter();
-          let suffix = "";
-          if (active) {
-            suffix = ` (Wild ${active.species.name} waiting \u2014 type 'catch', 'berry', or 'flee')`;
-          } else if (currentWords + words.length >= target && cd.spawnReadyInSec > 0) {
-            suffix = ` (Spawn cooldown: ${cd.spawnReadyInSec}s)`;
-          }
-          console.log(`${C2.dim}Typed ${words.length} words. Progress: [${(currentWords + words.length) % target}/${target} words]${suffix}${C2.reset}`);
-          await tracker.processInput(line);
-        }
-      }
+      await processWatcherLine(line, tracker, installer);
       if (!closing) {
         rl.prompt();
       }
@@ -4208,9 +4379,9 @@ ${C2.yellow}Trainer session paused! Your progress is saved.${C2.reset}
 
 // src/terminal/cli.ts
 var import_child_process3 = require("child_process");
-var path5 = __toESM(require("path"));
+var path6 = __toESM(require("path"));
 var http2 = __toESM(require("http"));
-var fs5 = __toESM(require("fs"));
+var fs6 = __toESM(require("fs"));
 var os5 = __toESM(require("os"));
 var BANNER = `
 ${C2.red}${C2.bold}\u2588\u2588\u2557   \u2588\u2588\u2557\u2588\u2588\u2588\u2588\u2588\u2588\u2588\u2557    ${C2.yellow}\u2588\u2588\u2588\u2588\u2588\u2588\u2557  \u2588\u2588\u2588\u2588\u2588\u2588\u2557 \u2588\u2588\u2557  \u2588\u2588\u2557\u2588\u2588\u2588\u2588\u2588\u2588\u2588\u2557 \u2588\u2588\u2588\u2588\u2588\u2588\u2557 \u2588\u2588\u2588\u2588\u2588\u2588\u2557 \u2588\u2588\u2588\u2588\u2588\u2588\u2557\u2588\u2588\u2588\u2588\u2588\u2588\u2588\u2557
@@ -4223,7 +4394,7 @@ ${C2.cyan}${C2.bold}  \u255A\u2550\u2550\u2550\u255D  \u255A\u2550\u2550\u2550\u
 `;
 function startWebPreview() {
   const port = Number(process.env.PORT) || 3e3;
-  const root = path5.join(__dirname, "..");
+  const root = path6.join(__dirname, "..");
   const mimeTypes = {
     ".html": "text/html",
     ".css": "text/css",
@@ -4236,15 +4407,15 @@ function startWebPreview() {
   const server = http2.createServer((req, res) => {
     const reqUrl = (req.url || "/").split("?")[0];
     const relPath = reqUrl === "/" || reqUrl === "/index.html" ? "media/preview.html" : reqUrl.replace(/^\/+/, "");
-    const filePath = path5.resolve(root, relPath);
-    if (!filePath.startsWith(root) || !fs5.existsSync(filePath) || fs5.statSync(filePath).isDirectory()) {
+    const filePath = path6.resolve(root, relPath);
+    if (!filePath.startsWith(root) || !fs6.existsSync(filePath) || fs6.statSync(filePath).isDirectory()) {
       res.writeHead(404, { "Content-Type": "text/plain" });
       res.end("404 Not Found");
       return;
     }
-    const ext = path5.extname(filePath).toLowerCase();
+    const ext = path6.extname(filePath).toLowerCase();
     res.writeHead(200, { "Content-Type": mimeTypes[ext] || "application/octet-stream" });
-    fs5.createReadStream(filePath).pipe(res);
+    fs6.createReadStream(filePath).pipe(res);
   });
   server.on("error", (err) => {
     console.error(`${C2.red}Failed to start preview server on port ${port}: ${err?.message || err}${C2.reset}`);
@@ -4257,16 +4428,28 @@ ${C2.green}${C2.bold}VS POKECODE Browser Preview is LIVE!${C2.reset}`);
 `);
   });
 }
+function parseShellArg(rawVal, allowAuto) {
+  const lower = rawVal.trim().toLowerCase();
+  if (allowAuto && lower === "auto") return "auto";
+  if (lower === "ps" || lower === "pwsh" || lower === "powershell") return "powershell";
+  if (lower === "cmd" || lower === "command-prompt") return "cmd";
+  if (lower === "bash" || lower === "gitbash" || lower === "git-bash") return "bash";
+  if (lower === "zsh") return "zsh";
+  if (lower === "fish") return "fish";
+  return null;
+}
 function showDoctor(installer, tracker) {
-  const pokeDir = path5.join(os5.homedir(), ".pokecode");
-  const cacheDir = path5.join(pokeDir, "cache", "images");
-  const cachedCount = fs5.existsSync(cacheDir) ? fs5.readdirSync(cacheDir).filter((f) => f.endsWith(".png")).length : 0;
+  const pokeDir = path6.join(os5.homedir(), ".pokecode");
+  const cacheDir = path6.join(pokeDir, "cache", "images");
+  const cachedCount = fs6.existsSync(cacheDir) ? fs6.readdirSync(cacheDir).filter((f) => f.endsWith(".png")).length : 0;
   const hooks = installer.getStatus();
   const colorMode = detectColorMode();
-  const pathDirs = (process.env.PATH || "").split(path5.delimiter).map((d) => d.toLowerCase());
-  const localBin = path5.join(os5.homedir(), ".local", "bin");
-  const npmBin = process.env.APPDATA ? path5.join(process.env.APPDATA, "npm") : "";
-  const binOnPath = pathDirs.includes(localBin.toLowerCase()) || (npmBin ? pathDirs.includes(npmBin.toLowerCase()) : false);
+  const normDir = (d) => d.replace(/[\\/]+$/, "").toLowerCase();
+  const pathDirs = (process.env.PATH || "").split(path6.delimiter).map(normDir).filter(Boolean);
+  const localBin = normDir(path6.join(os5.homedir(), ".local", "bin"));
+  const npmBin = process.env.APPDATA ? normDir(path6.join(process.env.APPDATA, "npm")) : "";
+  const binDir = process.argv[1] ? normDir(path6.dirname(process.argv[1])) : "";
+  const binOnPath = pathDirs.includes(localBin) || Boolean(npmBin && pathDirs.includes(npmBin)) || Boolean(binDir && pathDirs.includes(binDir));
   const nodeMajor = parseInt(process.versions.node.split(".")[0], 10);
   const active = tracker.getActiveEncounter();
   const filter = tracker.getFilter();
@@ -4280,8 +4463,8 @@ function showDoctor(installer, tracker) {
   }
   let dataWritable = false;
   try {
-    fs5.mkdirSync(pokeDir, { recursive: true });
-    fs5.accessSync(pokeDir, fs5.constants.W_OK);
+    fs6.mkdirSync(pokeDir, { recursive: true });
+    fs6.accessSync(pokeDir, fs6.constants.W_OK);
     dataWritable = true;
   } catch (_) {
   }
@@ -4316,12 +4499,31 @@ async function main() {
     case "install": {
       const shellFlag = args.find((a) => a.startsWith("--shell="));
       const targetFlag = args.find((a) => a.startsWith("--target="));
-      const rawTarget = shellFlag ? shellFlag.split("=")[1].toLowerCase() : "auto";
-      const target = rawTarget === "powershell" || rawTarget === "cmd" || rawTarget === "bash" || rawTarget === "zsh" || rawTarget === "fish" ? rawTarget : "auto";
-      const res = installer.installAll(target);
+      let target = "auto";
+      if (shellFlag) {
+        const parsedShell = parseShellArg(shellFlag.slice("--shell=".length), true);
+        if (!parsedShell) {
+          console.error(`${C2.red}Unknown shell "${shellFlag.slice("--shell=".length)}". Valid: auto, powershell, cmd, bash, zsh, fish.${C2.reset}
+`);
+          process.exitCode = 1;
+          break;
+        }
+        target = parsedShell;
+      }
+      let requestedFilter = null;
       if (targetFlag) {
-        const filterVal = targetFlag.slice("--target=".length);
-        tracker.setFilter(parseTargetFilterArgs([filterVal], tracker.getFilter()));
+        try {
+          requestedFilter = parseTargetFilterArgs([targetFlag.slice("--target=".length)], tracker.getFilter());
+        } catch (err) {
+          console.error(`${C2.red}${err?.message || err}${C2.reset}
+`);
+          process.exitCode = 1;
+          break;
+        }
+      }
+      const res = installer.installAll(target);
+      if (requestedFilter) {
+        tracker.setFilter(requestedFilter);
       } else if (tracker.getFilter().mode === "none") {
         tracker.setFilter(DEFAULT_TARGET_FILTER);
       } else {
@@ -4353,8 +4555,17 @@ async function main() {
     case "disable":
     case "uninstall": {
       const shellFlag = args.find((a) => a.startsWith("--shell="));
-      const rawTarget = shellFlag ? shellFlag.split("=")[1].toLowerCase() : "";
-      const target = rawTarget === "powershell" || rawTarget === "cmd" || rawTarget === "bash" || rawTarget === "zsh" || rawTarget === "fish" ? rawTarget : void 0;
+      let target;
+      if (shellFlag) {
+        const parsedShell = parseShellArg(shellFlag.slice("--shell=".length), false);
+        if (!parsedShell || parsedShell === "auto") {
+          console.error(`${C2.red}Unknown shell "${shellFlag.slice("--shell=".length)}". Valid: powershell, cmd, bash, zsh, fish.${C2.reset}
+`);
+          process.exitCode = 1;
+          break;
+        }
+        target = parsedShell;
+      }
       installer.uninstallAll(target);
       if (!target) {
         tracker.setEnabled(false);
@@ -4369,21 +4580,39 @@ async function main() {
     case "filter":
       runFilterCommand(args.slice(1), installer, tracker);
       break;
-    case "only":
-      runFilterCommand(args.length > 1 ? ["only", ...args.slice(1)] : [], installer, tracker);
+    case "only": {
+      const onlyArgs = args.slice(1);
+      if (onlyArgs.length === 1 && ["help", "--help", "-h"].includes(onlyArgs[0].toLowerCase())) {
+        printHelp("", "filter");
+      } else {
+        runFilterCommand(onlyArgs.length > 0 ? ["only", ...onlyArgs] : [], installer, tracker);
+      }
       break;
+    }
     case "hook": {
       const hookArgs = args.slice(1);
       let explicitShell;
+      let decodedText;
       const textParts = [];
       for (const a of hookArgs) {
         if (a.startsWith("--shell=")) {
           explicitShell = a.slice("--shell=".length);
+        } else if (a.startsWith("--hex=")) {
+          const hexStr = a.slice("--hex=".length);
+          if (/^[0-9a-fA-F]*$/.test(hexStr) && hexStr.length % 2 === 0) {
+            decodedText = Buffer.from(hexStr, "hex").toString("utf-8");
+          }
+        } else if (a.startsWith("--b64=")) {
+          try {
+            decodedText = Buffer.from(a.slice("--b64=".length), "base64").toString("utf-8");
+          } catch (_) {
+          }
         } else {
           textParts.push(a);
         }
       }
-      await tracker.processInput(textParts.join(" "), { shell: explicitShell });
+      const cmdText = decodedText !== void 0 ? decodedText : textParts.join(" ");
+      await tracker.processInput(cmdText, { shell: explicitShell });
       break;
     }
     case "spawn":

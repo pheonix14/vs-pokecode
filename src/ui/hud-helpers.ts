@@ -182,10 +182,10 @@ export function buildHelpGuideHtml(
       });
     }
     window.addEventListener('message', ev => {
-      if (ev.data && ev.data.type === 'FILTER_STATE') {
+      if (ev.data && ev.data.type === 'FILTER_STATE' && ev.data.payload) {
         const s = document.getElementById('help-filter-summary');
         const v = document.getElementById('help-vscode-status');
-        if (s) s.textContent = ev.data.payload.summary;
+        if (s && typeof ev.data.payload.summary === 'string') s.textContent = ev.data.payload.summary;
         if (v) {
           v.textContent = ev.data.payload.vscodeActive
             ? 'ACTIVE in VS Code + selected targets'

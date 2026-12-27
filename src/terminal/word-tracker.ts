@@ -3,6 +3,7 @@ import * as path from 'path';
 import * as os from 'os';
 import { execFile } from 'child_process';
 import { SaveManager } from '../storage/save-manager';
+import { atomicWriteJsonSync } from '../storage/file-system';
 import { SpawnEngine } from '../core/spawn-engine';
 import { EvolutionEngine } from '../core/evolution-engine';
 import { ITEMS_DATABASE } from '../data/items';
@@ -198,14 +199,8 @@ export class WordTracker {
 
   private atomicWriteJson(target: string, data: unknown): void {
     try {
-      const tmp = `${target}.${process.pid}.${Date.now()}.tmp`;
-      fs.writeFileSync(tmp, JSON.stringify(data, null, 2), 'utf-8');
-      fs.renameSync(tmp, target);
-    } catch (_) {
-      try {
-        fs.writeFileSync(target, JSON.stringify(data, null, 2), 'utf-8');
-      } catch (__) {}
-    }
+      atomicWriteJsonSync(target, data);
+    } catch (_) {}
   }
 
   private acquireSpawnLock(staleMs = 10000): boolean {

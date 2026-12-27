@@ -168,16 +168,30 @@ export function runFilterCommand(
     const nextFilter = parseTargetFilterArgs(rawArgs, current);
     const saved = tracker.setFilter(nextFilter);
 
-    // Ensure hooks are installed for any newly targeted local shells
-    if (saved.mode === 'all') {
-      installer.installAll('auto');
-    } else if (saved.mode === 'custom') {
-      for (const t of saved.targets) {
-        if (t === 'powershell' || t === 'cmd' || t === 'bash' || t === 'zsh' || t === 'fish') {
-          installer.installAll(t);
+    // Ensure hooks are installed only for newly targeted local shells not yet hooked
+    try {
+      const currentStatus = installer.getStatus();
+      if (saved.mode === 'all') {
+        if (
+          !currentStatus.powershell ||
+          (!currentStatus.cmd && process.platform === 'win32') ||
+          !currentStatus.bash
+        ) {
+          installer.installAll('auto');
+        }
+      } else if (saved.mode === 'custom') {
+        for (const t of saved.targets) {
+          if (
+            (t === 'powershell' || t === 'cmd' || t === 'bash' || t === 'zsh' || t === 'fish') &&
+            !currentStatus[t]
+          ) {
+            if (t === 'fish' && process.platform === 'win32') continue;
+            if (t === 'cmd' && process.platform !== 'win32') continue;
+            installer.installAll(t);
+          }
         }
       }
-    }
+    } catch (_) {}
 
     const summary = formatTargetFilterSummary(saved);
     console.log(`${C.green}${C.bold}VS POKECODE filter updated!${C.reset}`);

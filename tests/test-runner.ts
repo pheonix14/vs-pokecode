@@ -12,6 +12,7 @@ import { GameEngine } from '../src/core/game-engine';
 import { WordTracker } from '../src/terminal/word-tracker';
 import { PluginInstaller } from '../src/terminal/plugin-installer';
 import { printHelp, runFilterCommand } from '../src/terminal/commands';
+import { processWatcherLine } from '../src/terminal/interactive-watcher';
 import { formatStatusBarSnapshot, buildHelpGuideHtml } from '../src/ui/hud-helpers';
 import { POKEMON_BY_ID } from '../src/data/pokemon-db';
 import {
@@ -571,6 +572,283 @@ try {
     const doctorOut = execFileSync(process.execPath, [cliBin, 'doctor'], { env, encoding: 'utf-8' });
     assert.ok(doctorOut.includes('VS POKECODE DOCTOR'), 'CLI doctor executes cleanly');
     assert.ok(doctorOut.includes('Target Filter:'), 'CLI doctor shows Target Filter');
+  });
+
+  // Test 15: TargetFilter & SaveManager corruption/backup recovery
+  await runTest('TargetFilter rejects invalid trailing tokens & SaveManager recovers trainer from backup on corruption', () => {
+    const corruptCustom = normalizeTargetFilter({ mode: 'custom', targets: ['bogus'] });
+    assert.deepStrictEqual(corruptCustom, DEFAULT_TARGET_FILTER, 'All-invalid custom targets must fall back to all');
+
+    const emptyCustom = normalizeTargetFilter({ mode: 'custom', targets: [] });
+    assert.strictEqual(emptyCustom.mode, 'none', 'Explicit empty custom targets stays none');
+
+    assert.throws(() => parseTargetFilterArgs(['all', 'bogus']), TargetFilterParseError);
+    assert.throws(() => parseTargetFilterArgs(['all', 'none']), TargetFilterParseError);
+
+    const wsParsed = parseTargetFilterArgs(['powershell cmd']);
+    assert.deepStrictEqual(wsParsed.targets, ['powershell', 'cmd']);
+
+    const recDir = path.join(testDir, 'backup_recovery');
+    const pfs = new PokeFileSystem(recDir);
+    const sm = new SaveManager(recDir);
+    const trainer = sm.createNewTrainer();
+    trainer.totalKeystrokes = 777;
+    trainer.name = 'SavedHero';
+    sm.saveNow(trainer);
+    const backup = pfs.createBackup('trainer.json');
+    assert.ok(backup, 'Backup created');
+
+    // Corrupt trainer.json and settings.json
+    fs.writeFileSync(path.join(recDir, 'trainer.json'), '{broken json', 'utf-8');
+    fs.writeFileSync(path.join(recDir, 'settings.json'), '{broken json', 'utf-8');
+
+    const recovered = sm.loadTrainer();
+    assert.strictEqual(recovered.name, 'SavedHero', 'Recovered trainer from backup instead of wiping');
+    assert.strictEqual(recovered.totalKeystrokes, 777);
+
+    const recoveredSettings = sm.loadSettings();
+    assert.deepStrictEqual(recoveredSettings.targetFilter, DEFAULT_TARGET_FILTER);
+  });
+
+  // Test 16: GameEngine concurrency (no double-count, party->box overflow, dispose settings safety, forceSpawn, berry/flee)
+  await runTest('GameEngine merges concurrent state cleanly without double-counting, dropping party, or clobbering settings', () => {
+    const concDir = path.join(testDir, 'concurrency_sync');
+    const engine = new GameEngine({
+      onStateUpdate: () => {},
+      onEncounterSpawned: () => {},
+      onCatchSuccess: () => {},
+      onLevelUp: () => {},
+      onItemDrop: () => {},
+      onNotification: () => {}
+    }, concDir);
+
+    const startKeys = engine.getTrainer().totalKeystrokes;
+    for (let i = 0; i < 5; i++) {
+      engine.onTextTyped(4, 0);
+    }
+    assert.strictEqual(engine.getTrainer().totalKeystrokes, startKeys + 5);
+
+    // Simulate external terminal catching enough Pokemon to fill all 6 party slots + updating filter
+    const extSm = new SaveManager(concDir);
+    const extTrainer = extSm.loadTrainer();
+    const pika = POKEMON_BY_ID.get(25)!;
+    while (extTrainer.party.length < 6) {
+      extTrainer.party.push({
+        instanceId: `ext_${extTrainer.party.length}`,
+        speciesId: pika.id,
+        name: pika.name,
+        nickname: pika.name,
+        level: 5,
+        currentXp: 0,
+        xpToNextLevel: 100,
+        isShiny: false,
+        caughtAt: Date.now(),
+        types: pika.types,
+        spriteUrl: pika.spriteUrl,
+        stats: { ...pika.baseStats, maxHp: pika.baseStats.hp }
+      });
+    }
+    extTrainer.inventory['masterball'] = 2;
+    extSm.saveNow(extTrainer);
+    extSm.updateTargetFilter(parseTargetFilterArgs(['cmd']));
+
+    // Sync from disk: keystrokes must NOT double-count (must stay startKeys + 5)
+    engine.syncFromDisk();
+    assert.strictEqual(engine.getTrainer().totalKeystrokes, startKeys + 5, 'Pending keystrokes must not double-count');
+
+    // Manual forceSpawn bypasses filter and returns true
+    const spawned = engine.forceSpawn();
+    assert.strictEqual(spawned, true, 'forceSpawn spawns even when vscode-ext is filtered out');
+    const catchRes = engine.throwBall('masterball');
+    assert.strictEqual(catchRes.success, true);
+    assert.strictEqual(engine.getTrainer().party.length, 6, 'Party remains capped at 6');
+    assert.strictEqual(engine.getTrainer().box.length, 1, '7th Pokemon overflows to box instead of being dropped');
+
+    // Dispose must NOT overwrite newer external settings.json filter ('cmd')
+    engine.dispose();
+    const finalSettings = extSm.loadSettings();
+    assert.deepStrictEqual(finalSettings.targetFilter?.targets, ['cmd'], 'dispose must not clobber external filter');
+
+    // Synced terminal encounter feedBerry + getActiveEncounter berry log + flee
+    const encDir2 = path.join(testDir, 'berry_flee_sync');
+    const trk2 = new WordTracker(encDir2);
+    const eng2 = new GameEngine({
+      onStateUpdate: () => {},
+      onEncounterSpawned: () => {},
+      onCatchSuccess: () => {},
+      onLevelUp: () => {},
+      onItemDrop: () => {},
+      onNotification: () => {}
+    }, encDir2);
+    fs.writeFileSync(
+      path.join(encDir2, 'active_encounter.json'),
+      JSON.stringify({
+        encounterId: 'term_enc_berry',
+        pokemon: {
+          instanceId: 'term_pika_2',
+          speciesId: pika.id,
+          name: pika.name,
+          nickname: pika.name,
+          level: 5,
+          currentXp: 0,
+          xpToNextLevel: 100,
+          isShiny: false,
+          caughtAt: Date.now(),
+          types: pika.types,
+          spriteUrl: pika.spriteUrl,
+          stats: { ...pika.baseStats, maxHp: pika.baseStats.hp }
+        },
+        species: pika,
+        turnsRemaining: 4,
+        maxTurns: 4,
+        berryMultiplier: 1.0,
+        spawnedAt: Date.now(),
+        expiresAt: Date.now() + 60000
+      }),
+      'utf-8'
+    );
+    eng2.syncFromDisk();
+    const berryRes = eng2.feedBerry('razzberry');
+    assert.strictEqual(berryRes.success, true);
+    const activeAfterBerry = eng2.getActiveEncounter();
+    assert.ok(activeAfterBerry?.logs.some(l => l.includes('Razz')), 'Berry status appears in synced logs');
+    eng2.flee();
+    assert.strictEqual(trk2.getActiveEncounter(), null, 'Flee in VS Code clears terminal encounter');
+    eng2.dispose();
+  });
+
+  // Test 17: Windows CMD (x86) execution, AutoRun quote/&& preservation, Unix PowerShell guard, Zsh/Fish, uninstallAll
+  await runTest('PluginInstaller cmd/ps/zsh/fish scripts handle (x86) PATH, && AutoRun, null APPDATA, and clean uninstall', () => {
+    const fakeHome = path.join(testDir, 'shells_home');
+    const fakeLocal = path.join(fakeHome, 'AppData', 'Local');
+    fs.mkdirSync(path.join(fakeHome, '.config', 'fish'), { recursive: true });
+    fs.writeFileSync(path.join(fakeHome, '.zshrc'), '', 'utf-8');
+
+    const installer = new PluginInstaller({
+      homeDir: fakeHome,
+      localAppData: fakeLocal,
+      platform: 'win32',
+      skipRegistry: true,
+      hasGitBash: true,
+      hasPwsh: true
+    });
+    installer.installAll('auto');
+
+    // Verify PowerShell script guards $env:APPDATA and encodes command safely
+    const psScript = fs.readFileSync(path.join(fakeHome, '.pokecode', 'pokecode.plugin.ps1'), 'utf-8');
+    assert.ok(psScript.includes('if ($env:APPDATA)'), 'PowerShell script must guard missing $env:APPDATA');
+    assert.ok(psScript.includes('--b64='), 'PowerShell hook encodes commands safely with --b64=');
+
+    // Verify Clink Lua script uses --hex= (no raw quote interpolation)
+    const luaScript = fs.readFileSync(path.join(fakeHome, '.pokecode', 'pokecode.clink.lua'), 'utf-8');
+    assert.ok(luaScript.includes('--hex='), 'Clink hook uses hex encoding to prevent cmd.exe injection');
+
+    // Verify AutoRun stripping preserves quoted & and && chains
+    const sampleAutoRun = `"C:\\R&D\\init.cmd" && doskey /macros & if exist "%USERPROFILE%\\.pokecode\\pokecode.plugin.cmd" call "%USERPROFILE%\\.pokecode\\pokecode.plugin.cmd"`;
+    const stripped = installer.stripPokecodeFromAutoRun(sampleAutoRun);
+    assert.strictEqual(stripped, `"C:\\R&D\\init.cmd" && doskey /macros`, 'Preserves && and quoted & in AutoRun');
+
+    // Test real cmd.exe execution of pokecode.plugin.cmd with (x86) in PATH
+    if (process.platform === 'win32') {
+      const cmdPlugin = path.join(fakeHome, '.pokecode', 'pokecode.plugin.cmd');
+      const testEnv = {
+        ...process.env,
+        USERPROFILE: fakeHome,
+        PATH: `C:\\Program Files (x86)\\NVIDIA Corporation\\PhysX\\Common;${process.env.PATH || ''}`
+      };
+
+      const interactiveBat = path.join(testDir, 'test_interactive.cmd');
+      fs.writeFileSync(interactiveBat, `@echo off\r\ncall "${cmdPlugin}"\r\necho SHELL=%POKECODE_SHELL%\r\n`, 'utf-8');
+      const outInteractive = execFileSync('cmd.exe', ['/d', '/c', interactiveBat], {
+        env: { ...testEnv, CMDCMDLINE: 'C:\\Windows\\system32\\cmd.exe' },
+        encoding: 'utf-8'
+      });
+      assert.ok(outInteractive.includes('SHELL=cmd'), 'pokecode.plugin.cmd runs cleanly with (x86) in PATH');
+      assert.ok(!outInteractive.includes('unexpected'), 'No batch parse error on (x86)');
+
+      const skipBat = path.join(testDir, 'test_skip.cmd');
+      fs.writeFileSync(skipBat, `@echo off\r\nset "POKECODE_SHELL="\r\ncall "${cmdPlugin}"\r\necho SKIPPED_%POKECODE_SHELL%_END\r\n`, 'utf-8');
+      const outBatchSkip = execFileSync('cmd.exe', ['/d', '/c', skipBat], {
+        env: { ...testEnv, CMDCMDLINE: 'C:\\Windows\\system32\\cmd.exe /c "echo hi & echo bye"' },
+        encoding: 'utf-8'
+      });
+      assert.ok(outBatchSkip.includes('SKIPPED__END'), 'pokecode.plugin.cmd skips non-interactive /c subshells safely');
+    }
+
+    // Zsh & Fish explicit install/status/uninstall
+    const unixHome = path.join(testDir, 'unix_home');
+    fs.mkdirSync(path.join(unixHome, '.config', 'fish'), { recursive: true });
+    fs.writeFileSync(path.join(unixHome, '.zshrc'), '', 'utf-8');
+    const unixInst = new PluginInstaller({ homeDir: unixHome, platform: 'linux', skipRegistry: true });
+    const uRes = unixInst.installAll('auto');
+    assert.ok(uRes.installed.includes('zsh') && uRes.installed.includes('fish'));
+    unixInst.uninstallAll();
+    const uStatus = unixInst.getStatus();
+    assert.deepStrictEqual(uStatus, { powershell: false, cmd: false, bash: false, zsh: false, fish: false });
+
+    installer.uninstallAll();
+    assert.strictEqual(installer.getStatus().cmd, false, 'CMD status false after uninstallAll');
+    assert.strictEqual(installer.getStatus().powershell, false, 'PowerShell status false after uninstallAll');
+    assert.strictEqual(installer.getStatus().bash, false, 'Bash status false after uninstallAll');
+  });
+
+  // Test 18: CLI error validation, --hex/--b64 hook decoding, only help, and watcher filtering
+  await runTest('CLI rejects invalid --shell/--target, handles only help & --hex/--b64 hooks, and watcher skips filtered input', async () => {
+    const cliBin = path.resolve(__dirname, '..', 'bin', 'pokecode.js');
+    const isoHome = path.join(testDir, 'cli_edge_home');
+    fs.mkdirSync(isoHome, { recursive: true });
+    const env = {
+      ...process.env,
+      HOME: isoHome,
+      USERPROFILE: isoHome,
+      LOCALAPPDATA: path.join(isoHome, 'AppData', 'Local'),
+      POKECODE_OFFLINE: '1'
+    };
+
+    // pokecode off --shell=bogus must exit non-zero
+    let offFailed = false;
+    try {
+      execFileSync(process.execPath, [cliBin, 'off', '--shell=bogus'], { env, encoding: 'utf-8', stdio: 'pipe' });
+    } catch (_) {
+      offFailed = true;
+    }
+    assert.strictEqual(offFailed, true, 'off --shell=bogus must fail');
+
+    // pokecode on --target=bogus must exit non-zero
+    let onFailed = false;
+    try {
+      execFileSync(process.execPath, [cliBin, 'on', '--target=bogus'], { env, encoding: 'utf-8', stdio: 'pipe' });
+    } catch (_) {
+      onFailed = true;
+    }
+    assert.strictEqual(onFailed, true, 'on --target=bogus must fail');
+
+    // pokecode only help prints filter guide
+    const onlyHelp = execFileSync(process.execPath, [cliBin, 'only', 'help'], { env, encoding: 'utf-8' });
+    assert.ok(onlyHelp.includes('TERMINAL & EDITOR FILTER GUIDE'), 'only help displays filter help');
+
+    // --hex hook decoding with shell metacharacters
+    const payload = 'echo "a & b" | findstr x';
+    const hexPayload = Buffer.from(payload, 'utf-8').toString('hex');
+    execFileSync(process.execPath, [cliBin, 'filter', 'cmd'], { env, encoding: 'utf-8' });
+    execFileSync(process.execPath, [cliBin, 'hook', '--shell=cmd', `--hex=${hexPayload}`], { env, encoding: 'utf-8' });
+    const sess = JSON.parse(fs.readFileSync(path.join(isoHome, '.pokecode', 'terminal_session.json'), 'utf-8'));
+    assert.strictEqual(sess.lastCommand, payload, 'Hook decoded --hex payload exactly');
+    assert.strictEqual(sess.totalWords, 7, 'Counted all 7 whitespace tokens');
+
+    // Interactive watcher dispatch skips progress when filtered out
+    const wTracker = new WordTracker(path.join(isoHome, '.pokecode'));
+    const wInst = new PluginInstaller({ homeDir: isoHome, platform: 'win32', skipRegistry: true });
+    wTracker.setFilter(parseTargetFilterArgs(['powershell']));
+    const origLog = console.log;
+    const wLogs: string[] = [];
+    console.log = (...a: any[]) => wLogs.push(a.join(' '));
+    try {
+      await processWatcherLine('one two three four', wTracker, wInst, { shell: 'cmd', env: {} });
+      assert.ok(wLogs.join('\n').includes('Filtered'), 'Watcher reports filtered status instead of fake progress');
+    } finally {
+      console.log = origLog;
+    }
   });
 
 } finally {

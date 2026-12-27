@@ -26,6 +26,10 @@ Write-Host "    Node.js $(node -v) detected."
 # 2. Install global CLI via npm (zero native deps, pre-bundled bin/pokecode.js)
 Write-Host "    Installing CLI globally via npm..."
 npm install -g "https://github.com/$Repo/archive/refs/heads/master.tar.gz"
+if ($LASTEXITCODE -ne 0) {
+  Write-Error "npm install -g failed with exit code $LASTEXITCODE"
+  exit 1
+}
 
 # 3. Enable terminal hooks across PowerShell, CMD, and Git Bash (if detected)
 if (-not $NoHooks) {
@@ -40,6 +44,9 @@ if (-not $NoHooks) {
   if ($pokeCmd) {
     Write-Host "    Configuring terminal hooks and target filter ($Target)..."
     & $pokeCmd.Source on "--target=$Target"
+    if ($LASTEXITCODE -ne 0) {
+      Write-Warning "pokecode on returned exit code $LASTEXITCODE; run 'pokecode on' manually."
+    }
   } else {
     Write-Warning "pokecode binary not yet on PATH; open a new terminal and run 'pokecode on'."
   }
