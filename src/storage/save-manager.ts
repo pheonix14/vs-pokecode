@@ -103,12 +103,23 @@ export class SaveManager {
     trainer.updatedAt = Date.now();
     this.fs.atomicWriteJson('trainer.json', trainer);
     if (settings) {
-      this.fs.atomicWriteJson('settings.json', settings);
+      this.saveSettings(settings);
     }
     // Periodically make backups (e.g. 5% chance or on level up)
     if (Math.random() < 0.05) {
       this.fs.createBackup('trainer.json');
     }
+  }
+
+  /**
+   * Read latest trainer from disk only if it exists and is newer than lastSyncedUpdatedAt.
+   */
+  public readNewerTrainerFromDisk(lastSyncedUpdatedAt: number): TrainerProfile | null {
+    const disk = this.fs.readJson<TrainerProfile>('trainer.json');
+    if (disk && disk.version && (disk.updatedAt || 0) > lastSyncedUpdatedAt) {
+      return this.migrateTrainer(disk);
+    }
+    return null;
   }
 
   /**

@@ -37,6 +37,16 @@ export class PokeFileSystem {
     return this.baseDir;
   }
 
+  public getFileMtimeMs(filename: string): number {
+    try {
+      const targetPath = path.join(this.baseDir, filename);
+      if (!fs.existsSync(targetPath)) return 0;
+      return fs.statSync(targetPath).mtimeMs;
+    } catch (_) {
+      return 0;
+    }
+  }
+
   private initializeDirectories(): void {
     const dirs = [this.baseDir, this.sessionsDir, this.backupsDir];
     for (const dir of dirs) {
@@ -51,17 +61,23 @@ export class PokeFileSystem {
    */
   public atomicWriteJson<T>(filename: string, data: T): void {
     const targetPath = path.join(this.baseDir, filename);
-    const tempPath = `${targetPath}.${Date.now()}.tmp`;
+    const suffix = `${process.pid}.${Date.now()}.${Math.random().toString(36).slice(2, 6)}`;
+    const tempPath = `${targetPath}.${suffix}.tmp`;
     const jsonStr = JSON.stringify(data, null, 2);
 
     try {
       fs.writeFileSync(tempPath, jsonStr, 'utf-8');
       fs.renameSync(tempPath, targetPath);
     } catch (err) {
-      if (fs.existsSync(tempPath)) {
-        try { fs.unlinkSync(tempPath); } catch (_) {}
+      try {
+        fs.writeFileSync(targetPath, jsonStr, 'utf-8');
+      } catch (_) {
+        throw new Error(`[PokeFS] Failed to atomic-write ${filename}: ${err}`);
+      } finally {
+        if (fs.existsSync(tempPath)) {
+          try { fs.unlinkSync(tempPath); } catch (_) {}
+        }
       }
-      throw new Error(`[PokeFS] Failed to atomic-write ${filename}: ${err}`);
     }
   }
 

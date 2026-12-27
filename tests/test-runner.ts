@@ -8,6 +8,7 @@ import { TypingEngine } from '../src/core/typing-engine';
 import { SpawnEngine } from '../src/core/spawn-engine';
 import { EvolutionEngine } from '../src/core/evolution-engine';
 import { GameEngine } from '../src/core/game-engine';
+import { WordTracker } from '../src/terminal/word-tracker';
 import { POKEMON_BY_ID } from '../src/data/pokemon-db';
 import {
   ALL_TARGETS,
@@ -252,6 +253,94 @@ try {
 
     const corrupt = normalizeTargetFilter({ mode: 'bogus', targets: ['nope'] });
     assert.deepStrictEqual(corrupt, DEFAULT_TARGET_FILTER);
+  });
+
+  // Test 9: WordTracker isolated dir & target filter enforcement
+  await runTest('WordTracker enforces targetFilter across shells in real time', async () => {
+    const wtDir = path.join(testDir, 'wt_filter');
+    const tracker = new WordTracker(wtDir);
+    tracker.setFilter(parseTargetFilterArgs(['cmd']));
+
+    const skippedPs = await tracker.processInput('alpha beta gamma delta', { shell: 'powershell', env: {} });
+    assert.strictEqual(skippedPs, false);
+    assert.strictEqual(tracker.getSession().totalWords, 0, 'Filtered powershell words must not be counted');
+
+    await tracker.processInput('one two three four', { shell: 'cmd', env: {} });
+    assert.strictEqual(tracker.getSession().totalWords, 4, 'Allowed cmd words should be counted');
+
+    tracker.setFilter(parseTargetFilterArgs(['all']));
+    await tracker.processInput('five six seven', { shell: 'powershell', env: {} });
+    assert.strictEqual(tracker.getSession().totalWords, 7, 'Switching filter to all immediately resumes counting');
+  });
+
+  // Test 10: Real-time sync between terminal writes and GameEngine
+  await runTest('GameEngine syncs terminal state & filter changes in real time without clobbering', async () => {
+    const syncDir = path.join(testDir, 'realtime_sync');
+    let updates = 0;
+    const engine = new GameEngine({
+      onStateUpdate: () => { updates++; },
+      onEncounterSpawned: () => {},
+      onCatchSuccess: () => {},
+      onLevelUp: () => {},
+      onItemDrop: () => {},
+      onNotification: () => {}
+    }, syncDir);
+
+    const tracker = new WordTracker(syncDir);
+    // Simulate terminal catching a Pokemon and switching filter to powershell only
+    const smExt = new SaveManager(syncDir);
+    const extTrainer = smExt.loadTrainer();
+    const eevee = POKEMON_BY_ID.get(133) || POKEMON_BY_ID.get(4)!;
+    extTrainer.party.push({
+      instanceId: 'term_catch_1',
+      speciesId: eevee.id,
+      name: eevee.name,
+      nickname: eevee.name,
+      level: 7,
+      currentXp: 0,
+      xpToNextLevel: 100,
+      isShiny: false,
+      caughtAt: Date.now(),
+      types: eevee.types,
+      spriteUrl: eevee.spriteUrl,
+      stats: { ...eevee.baseStats, maxHp: eevee.baseStats.hp }
+    });
+    smExt.saveNow(extTrainer);
+    tracker.setFilter(parseTargetFilterArgs(['powershell']));
+
+    // Condition-based wait for fs.watch real-time sync (up to 2000ms)
+    const deadline = Date.now() + 2000;
+    while (Date.now() < deadline) {
+      if (
+        engine.getTrainer().party.some(p => p.instanceId === 'term_catch_1') &&
+        !engine.isActiveInVsCode()
+      ) {
+        break;
+      }
+      await new Promise(r => setTimeout(r, 25));
+    }
+
+    assert.ok(updates > 0, 'GameEngine emitted real-time state update');
+    assert.ok(engine.getTrainer().party.some(p => p.instanceId === 'term_catch_1'), 'Terminal catch synced to GameEngine');
+    assert.strictEqual(engine.isActiveInVsCode(), false, 'VS Code paused immediately when filtered to powershell');
+
+    // Typing in VS Code while filtered out must not advance meter or trigger encounter
+    const keysBefore = engine.getTypingStats().keystrokes;
+    for (let i = 0; i < 60; i++) {
+      engine.onTextTyped(5, 0);
+    }
+    assert.strictEqual(engine.getTypingStats().keystrokes, keysBefore, 'Filtered VS Code ignores typing');
+    assert.strictEqual(engine.getActiveEncounter(), null, 'Filtered VS Code does not spawn encounter');
+
+    // Restore filter to all and verify real-time resume
+    tracker.setFilter(parseTargetFilterArgs(['all']));
+    const deadline2 = Date.now() + 2000;
+    while (Date.now() < deadline2 && !engine.isActiveInVsCode()) {
+      await new Promise(r => setTimeout(r, 25));
+    }
+    assert.strictEqual(engine.isActiveInVsCode(), true, 'GameEngine resumed when filter returned to all');
+
+    engine.dispose();
   });
 
 } finally {
