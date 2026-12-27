@@ -176,7 +176,7 @@ function global:prompt {
         $pkCmd = Get-Command pokecode -ErrorAction SilentlyContinue
         if ($pkCmd) {
           $pkB64 = [Convert]::ToBase64String([System.Text.Encoding]::UTF8.GetBytes($pkLine))
-          & $pkCmd.Source hook --shell=powershell "--b64=$pkB64"
+          & $pkCmd.Source hook --shell=powershell "--b64=$pkB64" | Out-Host
         }
       }
     }
@@ -458,12 +458,34 @@ end
     return out.trim();
   }
 
+  private hasClinkBinary(): boolean {
+    if (!this.isWindows) return false;
+    const clinkBins = ['clink.bat', 'clink.exe', 'clink_x64.exe', 'clink_x86.exe'];
+    const candidateDirs = [
+      ...(process.env.PATH || '').split(path.delimiter).map(d => d.trim().replace(/^"+|"+$/g, '')).filter(Boolean),
+      path.join(process.env.ProgramFiles || 'C:\\Program Files', 'clink'),
+      path.join(process.env['ProgramFiles(x86)'] || 'C:\\Program Files (x86)', 'clink'),
+      path.join(this.localAppData, 'Programs', 'clink')
+    ];
+    for (const dir of candidateDirs) {
+      for (const bin of clinkBins) {
+        if (fs.existsSync(path.join(dir, bin))) {
+          return true;
+        }
+      }
+    }
+    return false;
+  }
+
   public installToCmd(): boolean {
     if (!this.isWindows) return false;
     this.generateCmdPluginScripts();
 
     const clinkDir = path.join(this.localAppData, 'clink');
-    if (fs.existsSync(clinkDir)) {
+    if (fs.existsSync(clinkDir) || this.hasClinkBinary()) {
+      if (!fs.existsSync(clinkDir)) {
+        fs.mkdirSync(clinkDir, { recursive: true });
+      }
       fs.copyFileSync(this.clinkPluginFile, path.join(clinkDir, 'pokecode.lua'));
     }
 

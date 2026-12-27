@@ -28,7 +28,7 @@
 ## What's New in v0.4.0
 
 * **Run Everywhere — Or Exactly Where You Want (`pokecode filter`)**: Switch in real time between running on **all terminals + VS Code**, **terminals only**, **VS Code only**, **PowerShell only**, **CMD only**, **Git Bash / Bash only**, custom combinations (`powershell,cmd`), or **paused (`none`)**.
-* **Full Windows Terminal Support**: `pokecode on` now wires **Windows PowerShell 5.1 / PowerShell 7**, **Windows CMD** (`AutoRun` + optional Clink Lua hook), and **Git Bash** (`~/.bashrc` + `~/.bash_profile`) alongside macOS/Linux **Bash**, **Zsh**, and **Fish**.
+* **Full Windows Terminal Support**: `pokecode on` now wires **Windows PowerShell 5.1 / PowerShell 7**, **Windows CMD** (`AutoRun` + optional Clink Lua hook), and **Git Bash** (`~/.bashrc` + `~/.bash_profile`) with native 24-bit conhost/WT colors and Windows 10/11 Toast notifications, alongside macOS/Linux **Bash**, **Zsh**, and **Fish**.
 * **Real-Time Cross-Process Sync**: Catching a Pokemon, feeding a berry, earning drops, or changing your filter in any terminal updates VS Code's **Status Bar**, **Companion Sidebar**, **Party**, **Bag**, and **Pokedex** immediately via `~/.pokecode/` file watching — and catching in VS Code clears the synced terminal encounter without clobbering saves.
 * **Interactive Help Everywhere**: Run `pokecode help [topic]` (`filter`, `terminals`, `catch`, `dex`) in any terminal, or open **VS POKECODE: Help & Command Guide** (`?` button) directly inside VS Code.
 * **Cross-Platform Build**: `npm run build` and `npm run package` now work cleanly out of the box on Windows, macOS, and Linux.
@@ -64,6 +64,7 @@ What this does automatically:
 
 Optional installer parameters (when downloading & running `install.ps1` locally):
 ```powershell
+.\install.ps1 -Local                    # Install from local cloned folder & local .vsix
 .\install.ps1 -Target powershell        # Only track PowerShell
 .\install.ps1 -NoVsCode                 # Skip VS Code extension install
 .\install.ps1 -NoHooks                  # Install CLI only without shell hooks
@@ -209,8 +210,8 @@ Without Clink, all commands (`pokecode watch`, `pokecode spawn`, `pokecode catch
 * `pokecode watch` — Interactive typing console (also accepts `catch`, `berry`, `flee`, `spawn`, `filter`, `dex`, `search`, `stats`, `help`, `exit`)
 * `pokecode stats` — Trainer card, inventory, buddy EXP, active encounter, and live cooldown timers
 * `pokecode doctor` — Verify Node.js, current shell, active filter, installed hooks, Clink, VS Code CLI, color mode, cache, and `PATH`
-* `pokecode web` — Start standalone browser HUD preview on `http://localhost:3000`
 * `pokecode code [dir]` — Launch VS Code in `[dir]`
+* `pokecode --version` (`-v`, `version`) — Print installed VS POKECODE version
 * `pokecode help [topic]` — Show full command reference or topic help (`filter`, `terminals`, `catch`, `dex`)
 
 ---
@@ -246,8 +247,9 @@ Open the Command Palette (`Ctrl+Shift+P` / `Cmd+Shift+P`) and search for `VS POK
   * Auto-spawn cooldown: **30s** (`POKECODE_SPAWN_COOLDOWN_SEC`)
   * Manual spawn cooldown: **10s** (`POKECODE_MANUAL_COOLDOWN_SEC`)
   * Catch throw cooldown: **3s** (`POKECODE_CATCH_COOLDOWN_SEC`)
-* **Offline & Color Modes**:
+* **Offline, Notification & Color Modes**:
   * `POKECODE_OFFLINE=1` disables PokeAPI lookups and uses built-in local sprites/data.
+  * `POKECODE_NO_NOTIFY=1` disables desktop/toast spawn notifications (`notify-send` / `osascript` / Windows Toast).
   * `NO_COLOR=1` disables ANSI colors; `FORCE_COLOR=3` forces 24-bit truecolor.
 
 ---
@@ -262,12 +264,6 @@ npm test
 npm run build
 npm run package
 code --install-extension vs-pokecode-0.4.0.vsix --force
-```
-
-Browser live HUD preview:
-```bash
-npm run dev:preview
-# or: pokecode web
 ```
 
 ---

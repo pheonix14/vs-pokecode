@@ -6,6 +6,10 @@ var __getOwnPropDesc = Object.getOwnPropertyDescriptor;
 var __getOwnPropNames = Object.getOwnPropertyNames;
 var __getProtoOf = Object.getPrototypeOf;
 var __hasOwnProp = Object.prototype.hasOwnProperty;
+var __export = (target, all) => {
+  for (var name in all)
+    __defProp(target, name, { get: all[name], enumerable: true });
+};
 var __copyProps = (to, from, except, desc) => {
   if (from && typeof from === "object" || typeof from === "function") {
     for (let key of __getOwnPropNames(from))
@@ -22,6 +26,14 @@ var __toESM = (mod, isNodeMode, target) => (target = mod != null ? __create(__ge
   isNodeMode || !mod || !mod.__esModule ? __defProp(target, "default", { value: mod, enumerable: true }) : target,
   mod
 ));
+var __toCommonJS = (mod) => __copyProps(__defProp({}, "__esModule", { value: true }), mod);
+
+// src/terminal/cli.ts
+var cli_exports = {};
+__export(cli_exports, {
+  getVsCodeLaunchCommand: () => getVsCodeLaunchCommand
+});
+module.exports = __toCommonJS(cli_exports);
 
 // src/terminal/word-tracker.ts
 var fs4 = __toESM(require("fs"));
@@ -1599,24 +1611,36 @@ function hslToRgb(h, s, l) {
 function quantRgb(v, step = 4) {
   return clamp(Math.round(v / step) * step, 0, 255);
 }
-function detectColorMode() {
-  if (process.env.NO_COLOR !== void 0 && process.env.NO_COLOR !== "") return "none";
-  if (process.env.TERM === "dumb") return "none";
-  if (process.env.FORCE_COLOR === "3") return "truecolor";
-  if (process.env.FORCE_COLOR === "0") return "none";
-  const colorTerm = (process.env.COLORTERM || "").toLowerCase();
+function detectColorMode(opts = {}) {
+  const env = opts.env ?? process.env;
+  const platform = opts.platform ?? process.platform;
+  const release2 = opts.release ?? os2.release();
+  const isTTY = opts.isTTY ?? Boolean(process.stdout.isTTY);
+  if (env.NO_COLOR !== void 0 && env.NO_COLOR !== "") return "none";
+  if (env.TERM === "dumb") return "none";
+  if (env.FORCE_COLOR === "3") return "truecolor";
+  if (env.FORCE_COLOR === "0") return "none";
+  const colorTerm = (env.COLORTERM || "").toLowerCase();
   if (colorTerm.includes("truecolor") || colorTerm.includes("24bit")) return "truecolor";
-  const termProgram = (process.env.TERM_PROGRAM || "").toLowerCase();
+  const termProgram = (env.TERM_PROGRAM || "").toLowerCase();
   if (termProgram === "vscode" || termProgram === "iterm.app" || termProgram === "wezterm" || termProgram === "hyper" || termProgram === "ghostty" || termProgram === "rio" || termProgram === "warp") {
     return "truecolor";
   }
-  if (process.env.WT_SESSION || process.env.KONSOLE_VERSION) return "truecolor";
-  const term = (process.env.TERM || "").toLowerCase();
+  if (env.WT_SESSION || env.KONSOLE_VERSION) return "truecolor";
+  const term = (env.TERM || "").toLowerCase();
   if (term.includes("kitty") || term.includes("alacritty") || term.includes("ghostty") || term.includes("wezterm")) {
     return "truecolor";
   }
   if (termProgram === "apple_terminal" || term.includes("256color")) return "256";
-  if (process.stdout.isTTY) return "256";
+  if (platform === "win32" && isTTY) {
+    const parts = release2.split(".").map((n) => parseInt(n, 10) || 0);
+    const major = parts[0] || 0;
+    const build = parts[2] || 0;
+    if (major > 10 || major === 10 && build >= 14931) {
+      return "truecolor";
+    }
+  }
+  if (isTTY) return "256";
   return "truecolor";
 }
 function rgbToAnsi256(r, g, b) {
@@ -2498,6 +2522,24 @@ async function getAsciiSpriteAsync(speciesId, options = {}) {
 }
 
 // src/terminal/word-tracker.ts
+function escapeXmlText(input) {
+  return input.replace(/[\u0000-\u0008\u000B\u000C\u000E-\u001F\u007F]/g, "").replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;").replace(/'/g, "&apos;").replace(/[\u2018\u2019\u201A\u201B]/g, (ch) => `&#x${ch.charCodeAt(0).toString(16)};`);
+}
+function buildWindowsToastScript(title, body) {
+  const safeTitle = escapeXmlText(title);
+  const safeBody = escapeXmlText(body);
+  const xml = `<toast><visual><binding template="ToastText02"><text id="1">${safeTitle}</text><text id="2">${safeBody}</text></binding></visual></toast>`;
+  return [
+    "try {",
+    "  $null = [Windows.UI.Notifications.ToastNotificationManager, Windows.UI.Notifications, ContentType = WindowsRuntime]",
+    "  $null = [Windows.Data.Xml.Dom.XmlDocument, Windows.Data.Xml.Dom.XmlDocument, ContentType = WindowsRuntime]",
+    "  $xml = New-Object Windows.Data.Xml.Dom.XmlDocument",
+    `  $xml.LoadXml('${xml}')`,
+    "  $toast = [Windows.UI.Notifications.ToastNotification]::new($xml)",
+    "  [Windows.UI.Notifications.ToastNotificationManager]::CreateToastNotifier('{1AC14E77-02E7-4E5D-B744-2EB1AE5198B7}\\WindowsPowerShell\\v1.0\\powershell.exe').Show($toast)",
+    "} catch {}"
+  ].join("\n");
+}
 var TYPE_RGB = {
   Normal: [190, 188, 168],
   Fire: [248, 128, 62],
@@ -3154,11 +3196,24 @@ ${dim}Another encounter is spawning right now. Try again in a moment.${reset}
 `);
   }
   sendDesktopNotification(pokemonName, level, isShiny) {
+    if (process.env.POKECODE_NO_NOTIFY === "1") return;
     const title = `VS POKECODE: Wild ${pokemonName}!`;
     const shinyStr = isShiny ? " [Shiny]" : "";
     const body = `A wild Lv.${level} ${pokemonName}${shinyStr} appeared! Run 'pokecode catch' to catch it.`;
     try {
-      if (process.platform === "linux" && (process.env.DISPLAY || process.env.WAYLAND_DISPLAY)) {
+      if (process.platform === "win32") {
+        const psScript = buildWindowsToastScript(title, body);
+        const encoded = Buffer.from(psScript, "utf16le").toString("base64");
+        const child = (0, import_child_process.execFile)(
+          "powershell.exe",
+          ["-NoProfile", "-NonInteractive", "-WindowStyle", "Hidden", "-EncodedCommand", encoded],
+          { windowsHide: true, timeout: 4e3 },
+          () => {
+          }
+        );
+        child.on("error", () => {
+        });
+      } else if (process.platform === "linux" && (process.env.DISPLAY || process.env.WAYLAND_DISPLAY)) {
         const child = (0, import_child_process.execFile)("notify-send", ["-t", "3500", title, body], () => {
         });
         child.on("error", () => {
@@ -3323,7 +3378,7 @@ function global:prompt {
         $pkCmd = Get-Command pokecode -ErrorAction SilentlyContinue
         if ($pkCmd) {
           $pkB64 = [Convert]::ToBase64String([System.Text.Encoding]::UTF8.GetBytes($pkLine))
-          & $pkCmd.Source hook --shell=powershell "--b64=$pkB64"
+          & $pkCmd.Source hook --shell=powershell "--b64=$pkB64" | Out-Host
         }
       }
     }
@@ -3587,11 +3642,32 @@ end
     }
     return out.trim();
   }
+  hasClinkBinary() {
+    if (!this.isWindows) return false;
+    const clinkBins = ["clink.bat", "clink.exe", "clink_x64.exe", "clink_x86.exe"];
+    const candidateDirs = [
+      ...(process.env.PATH || "").split(path5.delimiter).map((d) => d.trim().replace(/^"+|"+$/g, "")).filter(Boolean),
+      path5.join(process.env.ProgramFiles || "C:\\Program Files", "clink"),
+      path5.join(process.env["ProgramFiles(x86)"] || "C:\\Program Files (x86)", "clink"),
+      path5.join(this.localAppData, "Programs", "clink")
+    ];
+    for (const dir of candidateDirs) {
+      for (const bin of clinkBins) {
+        if (fs5.existsSync(path5.join(dir, bin))) {
+          return true;
+        }
+      }
+    }
+    return false;
+  }
   installToCmd() {
     if (!this.isWindows) return false;
     this.generateCmdPluginScripts();
     const clinkDir = path5.join(this.localAppData, "clink");
-    if (fs5.existsSync(clinkDir)) {
+    if (fs5.existsSync(clinkDir) || this.hasClinkBinary()) {
+      if (!fs5.existsSync(clinkDir)) {
+        fs5.mkdirSync(clinkDir, { recursive: true });
+      }
       fs5.copyFileSync(this.clinkPluginFile, path5.join(clinkDir, "pokecode.lua"));
     }
     if (!this.skipRegistry) {
@@ -3920,8 +3996,8 @@ function printHelp(banner = "", topic) {
 `);
   console.log(`${C2.bold}TOOLS & SETUP:${C2.reset}`);
   console.log(`  ${C2.green}pokecode doctor${C2.reset}             Check Node.js, shell hooks, target filter, cache, color mode & PATH`);
-  console.log(`  ${C2.green}pokecode web${C2.reset}                Launch browser preview on http://localhost:3000`);
   console.log(`  ${C2.green}pokecode code [dir]${C2.reset}         Launch VS Code with VS POKECODE`);
+  console.log(`  ${C2.green}pokecode --version${C2.reset}          Show installed VS POKECODE version`);
   console.log(`  ${C2.green}pokecode help [topic]${C2.reset}       Show this help guide (topics: filter, terminals, catch, dex)
 `);
 }
@@ -4380,9 +4456,26 @@ ${C2.yellow}Trainer session paused! Your progress is saved.${C2.reset}
 // src/terminal/cli.ts
 var import_child_process3 = require("child_process");
 var path6 = __toESM(require("path"));
-var http2 = __toESM(require("http"));
 var fs6 = __toESM(require("fs"));
 var os5 = __toESM(require("os"));
+function getCliVersion() {
+  const candidates = [
+    path6.resolve(__dirname, "..", "package.json"),
+    path6.resolve(__dirname, "..", "..", "package.json")
+  ];
+  for (const pkgPath of candidates) {
+    try {
+      if (fs6.existsSync(pkgPath)) {
+        const parsed = JSON.parse(fs6.readFileSync(pkgPath, "utf-8"));
+        if (typeof parsed?.version === "string" && parsed.version.trim()) {
+          return parsed.version.trim();
+        }
+      }
+    } catch (_) {
+    }
+  }
+  return "0.4.0";
+}
 var BANNER = `
 ${C2.red}${C2.bold}\u2588\u2588\u2557   \u2588\u2588\u2557\u2588\u2588\u2588\u2588\u2588\u2588\u2588\u2557    ${C2.yellow}\u2588\u2588\u2588\u2588\u2588\u2588\u2557  \u2588\u2588\u2588\u2588\u2588\u2588\u2557 \u2588\u2588\u2557  \u2588\u2588\u2557\u2588\u2588\u2588\u2588\u2588\u2588\u2588\u2557 \u2588\u2588\u2588\u2588\u2588\u2588\u2557 \u2588\u2588\u2588\u2588\u2588\u2588\u2557 \u2588\u2588\u2588\u2588\u2588\u2588\u2557\u2588\u2588\u2588\u2588\u2588\u2588\u2588\u2557
 ${C2.red}${C2.bold}\u2588\u2588\u2551   \u2588\u2588\u2551\u2588\u2588\u2554\u2550\u2550\u2550\u2550\u255D    ${C2.yellow}\u2588\u2588\u2554\u2550\u2550\u2588\u2588\u2557\u2588\u2588\u2554\u2550\u2550\u2550\u2588\u2588\u2557\u2588\u2588\u2551 \u2588\u2588\u2554\u255D\u2588\u2588\u2554\u2550\u2550\u2550\u2550\u255D\u2588\u2588\u2554\u2550\u2550\u2550\u2550\u255D\u2588\u2588\u2554\u2550\u2550\u2550\u2588\u2588\u2557\u2588\u2588\u2554\u2550\u2550\u2588\u2588\u2557\u2588\u2588\u2554\u2550\u2550\u2550\u2550\u255D
@@ -4390,43 +4483,21 @@ ${C2.white}${C2.bold}\u2588\u2588\u2551   \u2588\u2588\u2551\u2588\u2588\u2588\u
 ${C2.white}${C2.bold}\u255A\u2588\u2588\u2557 \u2588\u2588\u2554\u255D\u255A\u2550\u2550\u2550\u2550\u2588\u2588\u2551    ${C2.yellow}\u2588\u2588\u2554\u2550\u2550\u2550\u255D \u2588\u2588\u2551   \u2588\u2588\u2551\u2588\u2588\u2554\u2550\u2588\u2588\u2557 \u2588\u2588\u2554\u2550\u2550\u255D  \u2588\u2588\u2551     \u2588\u2588\u2551   \u2588\u2588\u2551\u2588\u2588\u2551  \u2588\u2588\u2551\u2588\u2588\u2554\u2550\u2550\u255D  
 ${C2.cyan}${C2.bold} \u255A\u2588\u2588\u2588\u2588\u2554\u255D \u2588\u2588\u2588\u2588\u2588\u2588\u2588\u2551    ${C2.yellow}\u2588\u2588\u2551     \u255A\u2588\u2588\u2588\u2588\u2588\u2588\u2554\u255D\u2588\u2588\u2551  \u2588\u2588\u2557\u2588\u2588\u2588\u2588\u2588\u2588\u2588\u2557\u255A\u2588\u2588\u2588\u2588\u2588\u2588\u2557\u255A\u2588\u2588\u2588\u2588\u2588\u2588\u2554\u255D\u2588\u2588\u2588\u2588\u2588\u2588\u2554\u255D\u2588\u2588\u2588\u2588\u2588\u2588\u2588\u2557
 ${C2.cyan}${C2.bold}  \u255A\u2550\u2550\u2550\u255D  \u255A\u2550\u2550\u2550\u2550\u2550\u2550\u255D    ${C2.yellow}\u255A\u2550\u255D      \u255A\u2550\u2550\u2550\u2550\u2550\u255D \u255A\u2550\u255D  \u255A\u2550\u255D\u255A\u2550\u2550\u2550\u2550\u2550\u2550\u255D \u255A\u2550\u2550\u2550\u2550\u2550\u255D \u255A\u2550\u2550\u2550\u2550\u2550\u255D \u255A\u2550\u2550\u2550\u2550\u2550\u255D \u255A\u2550\u2550\u2550\u2550\u2550\u2550\u255D${C2.reset}
-                                                                  ${C2.dim}v0.4.0${C2.reset}
+                                                                  ${C2.dim}v${getCliVersion()}${C2.reset}
 `;
-function startWebPreview() {
-  const port = Number(process.env.PORT) || 3e3;
-  const root = path6.join(__dirname, "..");
-  const mimeTypes = {
-    ".html": "text/html",
-    ".css": "text/css",
-    ".js": "application/javascript",
-    ".json": "application/json",
-    ".png": "image/png",
-    ".gif": "image/gif",
-    ".svg": "image/svg+xml"
-  };
-  const server = http2.createServer((req, res) => {
-    const reqUrl = (req.url || "/").split("?")[0];
-    const relPath = reqUrl === "/" || reqUrl === "/index.html" ? "media/preview.html" : reqUrl.replace(/^\/+/, "");
-    const filePath = path6.resolve(root, relPath);
-    if (!filePath.startsWith(root) || !fs6.existsSync(filePath) || fs6.statSync(filePath).isDirectory()) {
-      res.writeHead(404, { "Content-Type": "text/plain" });
-      res.end("404 Not Found");
-      return;
-    }
-    const ext = path6.extname(filePath).toLowerCase();
-    res.writeHead(200, { "Content-Type": mimeTypes[ext] || "application/octet-stream" });
-    fs6.createReadStream(filePath).pipe(res);
-  });
-  server.on("error", (err) => {
-    console.error(`${C2.red}Failed to start preview server on port ${port}: ${err?.message || err}${C2.reset}`);
-    process.exitCode = 1;
-  });
-  server.listen(port, () => {
-    console.log(`
-${C2.green}${C2.bold}VS POKECODE Browser Preview is LIVE!${C2.reset}`);
-    console.log(`Open ${C2.cyan}http://localhost:${port}${C2.reset} in your browser. Press Ctrl+C to stop.
-`);
-  });
+function getVsCodeLaunchCommand(dir, platform = process.platform, env = process.env) {
+  if (platform === "win32") {
+    return {
+      command: env.ComSpec || env.comspec || "cmd.exe",
+      args: ["/d", "/s", "/c", '"code "%POKECODE_LAUNCH_DIR%""'],
+      windowsVerbatimArguments: true,
+      env: {
+        ...env,
+        POKECODE_LAUNCH_DIR: dir.replace(/"/g, "").replace(/\\+$/, (m) => m + m)
+      }
+    };
+  }
+  return { command: "code", args: [dir] };
 }
 function parseShellArg(rawVal, allowAuto) {
   const lower = rawVal.trim().toLowerCase();
@@ -4652,10 +4723,6 @@ async function main() {
     case "status":
       showDoctor(installer, tracker);
       break;
-    case "web":
-    case "preview":
-      startWebPreview();
-      break;
     case "watch":
     case "live":
       startInteractiveWatcher();
@@ -4663,8 +4730,25 @@ async function main() {
     case "code":
     case "vs": {
       const dir = args[1] || ".";
+      if (process.platform === "win32") {
+        try {
+          (0, import_child_process3.execFileSync)("where.exe", ["code"], { stdio: "ignore" });
+        } catch (_) {
+          console.error(`${C2.red}Could not launch VS Code ("code" command not found in PATH).${C2.reset}`);
+          console.error(`${C2.dim}Install VS Code or enable "Shell Command: Install 'code' command in PATH".${C2.reset}`);
+          process.exitCode = 1;
+          break;
+        }
+      }
       console.log(`${C2.green}Opening VS Code with VS POKECODE in ${dir}...${C2.reset}`);
-      const child = (0, import_child_process3.spawn)("code", [dir], { stdio: "inherit", detached: true });
+      const launchSpec = getVsCodeLaunchCommand(dir);
+      const child = (0, import_child_process3.spawn)(launchSpec.command, launchSpec.args, {
+        stdio: "ignore",
+        detached: true,
+        windowsHide: true,
+        windowsVerbatimArguments: launchSpec.windowsVerbatimArguments,
+        env: launchSpec.env
+      });
       child.on("error", () => {
         console.error(`${C2.red}Could not launch VS Code ("code" command not found in PATH).${C2.reset}`);
         console.error(`${C2.dim}Install VS Code or enable "Shell Command: Install 'code' command in PATH".${C2.reset}`);
@@ -4673,6 +4757,11 @@ async function main() {
       child.unref();
       break;
     }
+    case "version":
+    case "--version":
+    case "-v":
+      console.log(getCliVersion());
+      break;
     case "help":
     case "--help":
     case "-h":
@@ -4688,7 +4777,13 @@ async function main() {
       break;
   }
 }
-main().catch((err) => {
-  console.error(err);
-  process.exit(1);
+if (require.main === module) {
+  main().catch((err) => {
+    console.error(err);
+    process.exit(1);
+  });
+}
+// Annotate the CommonJS export names for ESM import in node:
+0 && (module.exports = {
+  getVsCodeLaunchCommand
 });

@@ -33,7 +33,6 @@
     "bin/pokecode.js",
     "dist/extension.js",
     "media/**",
-    "scripts/**",
     "README.md",
     "LICENSE"
   ],
@@ -144,8 +143,7 @@
     "watch": "esbuild ./src/extension.ts --bundle --outfile=dist/extension.js --external:vscode --format=cjs --platform=node --watch",
     "vscode:prepublish": "npm run build",
     "package": "vsce package --no-dependencies --allow-missing-repository",
-    "test": "npx ts-node tests/test-runner.ts",
-    "dev:preview": "node scripts/dev-preview-server.js"
+    "test": "npx ts-node tests/test-runner.ts"
   },
   "devDependencies": {
     "@types/node": "^20.18.0",

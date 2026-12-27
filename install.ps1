@@ -2,7 +2,8 @@
 param(
   [string]$Target = "all",
   [switch]$NoHooks,
-  [switch]$NoVsCode
+  [switch]$NoVsCode,
+  [switch]$Local
 )
 
 $ErrorActionPreference = "Stop"
@@ -23,9 +24,20 @@ if ($nodeMajor -lt 18) {
 }
 Write-Host "    Node.js $(node -v) detected."
 
+$localRoot = if ($PSScriptRoot) { $PSScriptRoot } else { (Get-Location).Path }
+
 # 2. Install global CLI via npm (zero native deps, pre-bundled bin/pokecode.js)
-Write-Host "    Installing CLI globally via npm..."
-npm install -g "https://github.com/$Repo/archive/refs/heads/master.tar.gz"
+if ($Local) {
+  if (-not (Test-Path (Join-Path $localRoot "package.json"))) {
+    Write-Error "-Local specified, but package.json was not found in $localRoot."
+    exit 1
+  }
+  Write-Host "    Installing CLI globally from local folder ($localRoot)..."
+  npm install -g $localRoot
+} else {
+  Write-Host "    Installing CLI globally via npm..."
+  npm install -g "https://github.com/$Repo/archive/refs/heads/master.tar.gz"
+}
 if ($LASTEXITCODE -ne 0) {
   Write-Error "npm install -g failed with exit code $LASTEXITCODE"
   exit 1
@@ -54,18 +66,41 @@ if (-not $NoHooks) {
 
 # 4. Optionally install latest VS Code extension (.vsix)
 if (-not $NoVsCode -and (Get-Command code -ErrorAction SilentlyContinue)) {
-  try {
-    $release = Invoke-RestMethod -Uri "https://api.github.com/repos/$Repo/releases/latest" -Headers @{ "User-Agent" = "pokecode-installer" }
-    $asset = $release.assets | Where-Object { $_.name -like "*.vsix" } | Select-Object -First 1
-    if ($asset) {
-      $tmpVsix = Join-Path $env:TEMP $asset.name
-      Invoke-WebRequest -Uri $asset.browser_download_url -OutFile $tmpVsix
-      code --install-extension $tmpVsix --force | Out-Null
-      Remove-Item $tmpVsix -Force -ErrorAction SilentlyContinue
-      Write-Host "    VS Code extension installed." -ForegroundColor Green
+  if ($Local) {
+    $localVsix = Get-ChildItem -Path $localRoot -Filter "vs-pokecode-*.vsix" -ErrorAction SilentlyContinue |
+      Sort-Object {
+        if ($_.BaseName -match '(\d+\.\d+\.\d+)') { [version]$matches[1] } else { [version]'0.0.0' }
+      } -Descending |
+      Select-Object -First 1
+    if ($localVsix) {
+      code --install-extension $localVsix.FullName --force | Out-Null
+      if ($LASTEXITCODE -eq 0) {
+        Write-Host "    VS Code extension installed from $($localVsix.Name)." -ForegroundColor Green
+      } else {
+        Write-Warning "code --install-extension exited with code $LASTEXITCODE"
+      }
+    } else {
+      Write-Warning "No local vs-pokecode-*.vsix found in $localRoot; run 'npm run package' first or omit -Local."
     }
-  } catch {
-    Write-Warning "Could not install VS Code extension automatically: $_"
+  } else {
+    try {
+      $release = Invoke-RestMethod -Uri "https://api.github.com/repos/$Repo/releases/latest" -Headers @{ "User-Agent" = "pokecode-installer" }
+      $asset = $release.assets | Where-Object { $_.name -like "*.vsix" } | Select-Object -First 1
+      if ($asset) {
+        $tmpVsix = Join-Path $env:TEMP $asset.name
+        Invoke-WebRequest -Uri $asset.browser_download_url -OutFile $tmpVsix
+        code --install-extension $tmpVsix --force | Out-Null
+        $codeExit = $LASTEXITCODE
+        Remove-Item $tmpVsix -Force -ErrorAction SilentlyContinue
+        if ($codeExit -eq 0) {
+          Write-Host "    VS Code extension installed." -ForegroundColor Green
+        } else {
+          Write-Warning "code --install-extension exited with code $codeExit"
+        }
+      }
+    } catch {
+      Write-Warning "Could not install VS Code extension automatically: $_"
+    }
   }
 }
 

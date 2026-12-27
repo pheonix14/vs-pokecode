@@ -123,8 +123,8 @@ export function printHelp(banner = '', topic?: string): void {
 
   console.log(`${C.bold}TOOLS & SETUP:${C.reset}`);
   console.log(`  ${C.green}pokecode doctor${C.reset}             Check Node.js, shell hooks, target filter, cache, color mode & PATH`);
-  console.log(`  ${C.green}pokecode web${C.reset}                Launch browser preview on http://localhost:3000`);
   console.log(`  ${C.green}pokecode code [dir]${C.reset}         Launch VS Code with VS POKECODE`);
+  console.log(`  ${C.green}pokecode --version${C.reset}          Show installed VS POKECODE version`);
   console.log(`  ${C.green}pokecode help [topic]${C.reset}       Show this help guide (topics: filter, terminals, catch, dex)\n`);
 }
 

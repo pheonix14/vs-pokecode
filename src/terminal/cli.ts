@@ -32,9 +32,26 @@ import {
 } from './commands';
 import { spawn, execFileSync } from 'child_process';
 import * as path from 'path';
-import * as http from 'http';
 import * as fs from 'fs';
 import * as os from 'os';
+
+function getCliVersion(): string {
+  const candidates = [
+    path.resolve(__dirname, '..', 'package.json'),
+    path.resolve(__dirname, '..', '..', 'package.json')
+  ];
+  for (const pkgPath of candidates) {
+    try {
+      if (fs.existsSync(pkgPath)) {
+        const parsed = JSON.parse(fs.readFileSync(pkgPath, 'utf-8'));
+        if (typeof parsed?.version === 'string' && parsed.version.trim()) {
+          return parsed.version.trim();
+        }
+      }
+    } catch (_) {}
+  }
+  return '0.4.0';
+}
 
 const BANNER = `
 ${C.red}${C.bold}██╗   ██╗███████╗    ${C.yellow}██████╗  ██████╗ ██╗  ██╗███████╗ ██████╗ ██████╗ ██████╗███████╗
@@ -43,45 +60,33 @@ ${C.white}${C.bold}██║   ██║███████╗    ${C.yellow}�
 ${C.white}${C.bold}╚██╗ ██╔╝╚════██║    ${C.yellow}██╔═══╝ ██║   ██║██╔═██╗ ██╔══╝  ██║     ██║   ██║██║  ██║██╔══╝  
 ${C.cyan}${C.bold} ╚████╔╝ ███████║    ${C.yellow}██║     ╚██████╔╝██║  ██╗███████╗╚██████╗╚██████╔╝██████╔╝███████╗
 ${C.cyan}${C.bold}  ╚═══╝  ╚══════╝    ${C.yellow}╚═╝      ╚═════╝ ╚═╝  ╚═╝╚══════╝ ╚═════╝ ╚═════╝ ╚═════╝ ╚══════╝${C.reset}
-                                                                  ${C.dim}v0.4.0${C.reset}
+                                                                  ${C.dim}v${getCliVersion()}${C.reset}
 `;
 
-function startWebPreview() {
-  const port = Number(process.env.PORT) || 3000;
-  const root = path.join(__dirname, '..');
-  const mimeTypes: Record<string, string> = {
-    '.html': 'text/html',
-    '.css': 'text/css',
-    '.js': 'application/javascript',
-    '.json': 'application/json',
-    '.png': 'image/png',
-    '.gif': 'image/gif',
-    '.svg': 'image/svg+xml'
-  };
+export interface VsCodeLaunchSpec {
+  command: string;
+  args: string[];
+  windowsVerbatimArguments?: boolean;
+  env?: NodeJS.ProcessEnv;
+}
 
-  const server = http.createServer((req, res) => {
-    const reqUrl = (req.url || '/').split('?')[0];
-    const relPath = reqUrl === '/' || reqUrl === '/index.html' ? 'media/preview.html' : reqUrl.replace(/^\/+/, '');
-    const filePath = path.resolve(root, relPath);
-    if (!filePath.startsWith(root) || !fs.existsSync(filePath) || fs.statSync(filePath).isDirectory()) {
-      res.writeHead(404, { 'Content-Type': 'text/plain' });
-      res.end('404 Not Found');
-      return;
-    }
-    const ext = path.extname(filePath).toLowerCase();
-    res.writeHead(200, { 'Content-Type': mimeTypes[ext] || 'application/octet-stream' });
-    fs.createReadStream(filePath).pipe(res);
-  });
-
-  server.on('error', (err: any) => {
-    console.error(`${C.red}Failed to start preview server on port ${port}: ${err?.message || err}${C.reset}`);
-    process.exitCode = 1;
-  });
-
-  server.listen(port, () => {
-    console.log(`\n${C.green}${C.bold}VS POKECODE Browser Preview is LIVE!${C.reset}`);
-    console.log(`Open ${C.cyan}http://localhost:${port}${C.reset} in your browser. Press Ctrl+C to stop.\n`);
-  });
+export function getVsCodeLaunchCommand(
+  dir: string,
+  platform: NodeJS.Platform = process.platform,
+  env: NodeJS.ProcessEnv = process.env
+): VsCodeLaunchSpec {
+  if (platform === 'win32') {
+    return {
+      command: env.ComSpec || env.comspec || 'cmd.exe',
+      args: ['/d', '/s', '/c', '"code "%POKECODE_LAUNCH_DIR%""'],
+      windowsVerbatimArguments: true,
+      env: {
+        ...env,
+        POKECODE_LAUNCH_DIR: dir.replace(/"/g, '').replace(/\\+$/, m => m + m)
+      }
+    };
+  }
+  return { command: 'code', args: [dir] };
 }
 
 function parseShellArg(rawVal: string, allowAuto: boolean): 'auto' | ShellKind | null {
@@ -328,11 +333,6 @@ async function main() {
       showDoctor(installer, tracker);
       break;
 
-    case 'web':
-    case 'preview':
-      startWebPreview();
-      break;
-
     case 'watch':
     case 'live':
       startInteractiveWatcher();
@@ -341,8 +341,25 @@ async function main() {
     case 'code':
     case 'vs': {
       const dir = args[1] || '.';
+      if (process.platform === 'win32') {
+        try {
+          execFileSync('where.exe', ['code'], { stdio: 'ignore' });
+        } catch (_) {
+          console.error(`${C.red}Could not launch VS Code ("code" command not found in PATH).${C.reset}`);
+          console.error(`${C.dim}Install VS Code or enable "Shell Command: Install 'code' command in PATH".${C.reset}`);
+          process.exitCode = 1;
+          break;
+        }
+      }
       console.log(`${C.green}Opening VS Code with VS POKECODE in ${dir}...${C.reset}`);
-      const child = spawn('code', [dir], { stdio: 'inherit', detached: true });
+      const launchSpec = getVsCodeLaunchCommand(dir);
+      const child = spawn(launchSpec.command, launchSpec.args, {
+        stdio: 'ignore',
+        detached: true,
+        windowsHide: true,
+        windowsVerbatimArguments: launchSpec.windowsVerbatimArguments,
+        env: launchSpec.env
+      });
       child.on('error', () => {
         console.error(`${C.red}Could not launch VS Code ("code" command not found in PATH).${C.reset}`);
         console.error(`${C.dim}Install VS Code or enable "Shell Command: Install 'code' command in PATH".${C.reset}`);
@@ -351,6 +368,12 @@ async function main() {
       child.unref();
       break;
     }
+
+    case 'version':
+    case '--version':
+    case '-v':
+      console.log(getCliVersion());
+      break;
 
     case 'help':
     case '--help':
@@ -369,7 +392,9 @@ async function main() {
   }
 }
 
-main().catch((err) => {
-  console.error(err);
-  process.exit(1);
-});
+if (require.main === module) {
+  main().catch((err) => {
+    console.error(err);
+    process.exit(1);
+  });
+}

@@ -2,17 +2,18 @@ import * as assert from 'assert';
 import * as fs from 'fs';
 import * as path from 'path';
 import * as os from 'os';
-import { execFileSync } from 'child_process';
+import { execFileSync, spawnSync } from 'child_process';
 import { PokeFileSystem } from '../src/storage/file-system';
 import { SaveManager } from '../src/storage/save-manager';
 import { TypingEngine } from '../src/core/typing-engine';
 import { SpawnEngine } from '../src/core/spawn-engine';
 import { EvolutionEngine } from '../src/core/evolution-engine';
 import { GameEngine } from '../src/core/game-engine';
-import { WordTracker } from '../src/terminal/word-tracker';
+import { WordTracker, buildWindowsToastScript } from '../src/terminal/word-tracker';
 import { PluginInstaller } from '../src/terminal/plugin-installer';
 import { printHelp, runFilterCommand } from '../src/terminal/commands';
 import { processWatcherLine } from '../src/terminal/interactive-watcher';
+import { detectColorMode } from '../src/terminal/ascii-renderer';
 import { formatStatusBarSnapshot, buildHelpGuideHtml } from '../src/ui/hud-helpers';
 import { POKEMON_BY_ID } from '../src/data/pokemon-db';
 import {
@@ -849,6 +850,269 @@ try {
     } finally {
       console.log = origLog;
     }
+  });
+
+  // Test 19: CLI --version prints 0.4.0 without incrementing word count
+  await runTest('CLI --version prints version without recording word stats', async () => {
+    const cliSrc = path.resolve(__dirname, '..', 'src', 'terminal', 'cli.ts');
+    const tsNodeBin = require.resolve('ts-node/dist/bin.js');
+    const isoHome = path.join(testDir, 'win_ver_home');
+    fs.mkdirSync(isoHome, { recursive: true });
+    const env = {
+      ...process.env,
+      HOME: isoHome,
+      USERPROFILE: isoHome,
+      LOCALAPPDATA: path.join(isoHome, 'AppData', 'Local'),
+      POKECODE_OFFLINE: '1'
+    };
+    const verOut = execFileSync(process.execPath, [tsNodeBin, '--transpile-only', cliSrc, '--version'], {
+      env,
+      encoding: 'utf-8'
+    });
+    assert.ok(verOut.trim().includes('0.4.0'), `Expected 0.4.0 from --version, got: ${verOut}`);
+    assert.strictEqual(
+      fs.existsSync(path.join(isoHome, '.pokecode', 'terminal_session.json')),
+      false,
+      '--version must not record typed-word stats'
+    );
+  });
+
+  // Test 20: Clink binary on PATH triggers pokecode.lua install even before %LOCALAPPDATA%\clink exists
+  await runTest('PluginInstaller detects Clink on PATH before %LOCALAPPDATA%\\clink exists', async () => {
+    const isoHome = path.join(testDir, 'win_clink_home');
+    const clinkLocalAppData = path.join(isoHome, 'ClinkAppData', 'Local');
+    const clinkBinDir = path.join(isoHome, 'fake_clink_bin');
+    fs.mkdirSync(clinkLocalAppData, { recursive: true });
+    fs.mkdirSync(clinkBinDir, { recursive: true });
+    fs.writeFileSync(path.join(clinkBinDir, 'clink_x64.exe'), '', 'utf-8');
+
+    const origPath = process.env.PATH;
+    try {
+      process.env.PATH = `${clinkBinDir}${path.delimiter}${origPath || ''}`;
+      const clinkInst = new PluginInstaller({
+        homeDir: isoHome,
+        localAppData: clinkLocalAppData,
+        platform: 'win32',
+        skipRegistry: true
+      });
+      clinkInst.installToCmd();
+      assert.strictEqual(clinkInst.isClinkInstalled(), true, 'Clink on PATH must install pokecode.lua and report installed');
+    } finally {
+      process.env.PATH = origPath;
+    }
+  });
+
+  // Test 21: Windows 10/11 conhost TTY defaults to truecolor when WT_SESSION/TERM/COLORTERM are unset
+  await runTest('Windows conhost TTY defaults to truecolor when TERM and WT_SESSION are unset', async () => {
+    const savedEnv = {
+      NO_COLOR: process.env.NO_COLOR,
+      TERM: process.env.TERM,
+      FORCE_COLOR: process.env.FORCE_COLOR,
+      WT_SESSION: process.env.WT_SESSION,
+      COLORTERM: process.env.COLORTERM,
+      TERM_PROGRAM: process.env.TERM_PROGRAM
+    };
+    const origIsTTY = process.stdout.isTTY;
+    try {
+      delete process.env.NO_COLOR;
+      delete process.env.TERM;
+      delete process.env.FORCE_COLOR;
+      delete process.env.WT_SESSION;
+      delete process.env.COLORTERM;
+      delete process.env.TERM_PROGRAM;
+      Object.defineProperty(process.stdout, 'isTTY', { value: true, configurable: true });
+      if (process.platform === 'win32') {
+        assert.strictEqual(detectColorMode(), 'truecolor', 'Windows conhost TTY should default to truecolor');
+      }
+      assert.strictEqual(
+        detectColorMode({ platform: 'win32', release: '10.0.22631', isTTY: true, env: {} }),
+        'truecolor',
+        'Win11 build >= 14931 returns truecolor'
+      );
+      assert.strictEqual(
+        detectColorMode({ platform: 'win32', release: '10.0.14393', isTTY: true, env: {} }),
+        '256',
+        'Older Win10 build < 14931 returns 256'
+      );
+      assert.strictEqual(
+        detectColorMode({ platform: 'win32', release: '10.0', isTTY: true, env: {} }),
+        '256',
+        'Malformed build === 0 safely falls back to 256'
+      );
+    } finally {
+      Object.defineProperty(process.stdout, 'isTTY', { value: origIsTTY, configurable: true });
+      for (const [k, v] of Object.entries(savedEnv)) {
+        if (v === undefined) delete process.env[k];
+        else process.env[k] = v;
+      }
+    }
+  });
+
+  // Test 22: PowerShell prompt function isolates hook stdout via Out-Host so prompt returns only [string]
+  await runTest('PowerShell prompt hook writes output to host without polluting prompt return value', async () => {
+    if (process.platform !== 'win32') return;
+    const isoHome = path.join(testDir, 'win_ps_prompt_home');
+    fs.mkdirSync(isoHome, { recursive: true });
+    const baseEnv = {
+      ...process.env,
+      HOME: isoHome,
+      USERPROFILE: isoHome,
+      LOCALAPPDATA: path.join(isoHome, 'AppData', 'Local'),
+      POKECODE_OFFLINE: '1'
+    };
+    const psInst = new PluginInstaller({ homeDir: isoHome, platform: 'win32', skipRegistry: true });
+    psInst.installToPowerShell(true);
+    const psPlugin = path.join(isoHome, '.pokecode', 'pokecode.plugin.ps1');
+    const fakePokeBin = path.join(isoHome, 'fake_poke_bin');
+    fs.mkdirSync(fakePokeBin, { recursive: true });
+    fs.writeFileSync(
+      path.join(fakePokeBin, 'pokecode.cmd'),
+      '@echo off\r\necho WILD POKEMON APPEARED\r\necho LINE 2 OF SPRITE\r\nexit /b 7\r\n',
+      'utf-8'
+    );
+    const psCheckInput = [
+      `$env:PATH = "${fakePokeBin};" + $env:PATH`,
+      `function prompt { "PS_OK> " }`,
+      `. "${psPlugin}"`,
+      `$pkSimulatedCmd = 'echo one two three four'`,
+      `$global:LASTEXITCODE = 42`,
+      `$ret = prompt`,
+      `$afterExit = $global:LASTEXITCODE`,
+      `if ($ret -is [array]) { Write-Output ("RET_TYPE=Array COUNT=" + $ret.Count + " JOINED=" + ($ret -join "|")) } else { Write-Output ("RET_TYPE=" + $ret.GetType().Name + " VAL=" + $ret) }`,
+      `Write-Output ("LASTEXIT=" + $afterExit)`,
+      `exit`
+    ].join('\r\n') + '\r\n';
+    const psOut = execFileSync('powershell.exe', ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-Command', '-'], {
+      env: baseEnv,
+      input: psCheckInput,
+      encoding: 'utf-8'
+    });
+    assert.ok(psOut.includes('RET_TYPE=String VAL=PS_OK>'), `PowerShell prompt return polluted by hook stdout:\n${psOut}`);
+    assert.ok(psOut.includes('WILD POKEMON APPEARED'), `PowerShell prompt failed to emit hook output:\n${psOut}`);
+    assert.ok(psOut.includes('LASTEXIT=42'), `PowerShell prompt clobbered $LASTEXITCODE:\n${psOut}`);
+  });
+
+  // Test 23: pokecode code launches Windows code.cmd cleanly with spaces/metacharacters and no DEP0190 on stderr
+  await runTest('CLI code command executes code.cmd on Windows with spaces/metacharacters and zero DEP0190 stderr', async () => {
+    if (process.platform !== 'win32') return;
+    const cliSrc = path.resolve(__dirname, '..', 'src', 'terminal', 'cli.ts');
+    const tsNodeBin = require.resolve('ts-node/dist/bin.js');
+    const isoHome = path.join(testDir, 'win_code_home');
+    const fakeCodeBin = path.join(isoHome, 'fake_code_bin');
+    const spaceWorkspace = path.join(isoHome, 'my project');
+    const metaWorkspace = path.join(isoHome, 'a&b^c_%OS%');
+    const markerFile = path.join(isoHome, 'code_invoked.txt');
+    fs.mkdirSync(fakeCodeBin, { recursive: true });
+    fs.mkdirSync(spaceWorkspace, { recursive: true });
+    fs.mkdirSync(metaWorkspace, { recursive: true });
+    fs.writeFileSync(
+      path.join(fakeCodeBin, 'code.cmd'),
+      `@echo off\r\n"${process.execPath}" -e "require('fs').writeFileSync(process.argv[1], process.argv[2], 'utf8')" "${markerFile}" %*\r\n`,
+      'utf-8'
+    );
+    const env = {
+      ...process.env,
+      HOME: isoHome,
+      USERPROFILE: isoHome,
+      PATH: `${fakeCodeBin}${path.delimiter}${process.env.PATH || ''}`,
+      POKECODE_OFFLINE: '1'
+    };
+
+    const trailingSlashWs = `${spaceWorkspace}\\`;
+    for (const targetWs of [spaceWorkspace, trailingSlashWs, metaWorkspace]) {
+      if (fs.existsSync(markerFile)) fs.unlinkSync(markerFile);
+      const res = spawnSync(process.execPath, [tsNodeBin, '--transpile-only', cliSrc, 'code', targetWs], {
+        env,
+        encoding: 'utf-8',
+        stdio: ['ignore', 'pipe', 'pipe']
+      });
+      assert.strictEqual(res.status, 0, `code launch failed: ${res.stderr}`);
+      assert.ok(!String(res.stderr || '').includes('DEP0190'), `Must not emit DEP0190 on stderr: ${res.stderr}`);
+      const deadline = Date.now() + 3000;
+      while (!fs.existsSync(markerFile) && Date.now() < deadline) {
+        Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 50);
+      }
+      assert.ok(fs.existsSync(markerFile), `Windows code.cmd must run for ${targetWs}`);
+      const markerText = fs.readFileSync(markerFile, 'utf-8');
+      assert.strictEqual(markerText, targetWs, `Expected literal workspace path, got: ${markerText}`);
+    }
+  });
+
+  // Test 24: Windows Toast notification script builder escapes XML, curly quotes & control chars cleanly
+  await runTest('buildWindowsToastScript escapes XML metacharacters, curly quotes, and control chars cleanly', async () => {
+    const script = buildWindowsToastScript(
+      'VS POKECODE: Wild Pikachu & Farfetch\u2019d!',
+      'Lv.5 <Shiny> "Special"\x07'
+    );
+    assert.ok(
+      script.includes('ToastNotificationManager'),
+      `Toast script must reference ToastNotificationManager, got: ${script}`
+    );
+    assert.ok(script.includes('Pikachu &amp; Farfetch'), 'Must XML-escape & in title');
+    assert.ok(script.includes('&lt;Shiny&gt; &quot;Special&quot;'), 'Must XML-escape < > " in body');
+    assert.ok(!script.includes('\x07'), 'Must strip illegal XML 1.0 control characters');
+    assert.ok(!script.includes('\u2019'), 'Must encode Unicode curly apostrophes so PowerShell string stays intact');
+    if (process.platform === 'win32') {
+      const encoded = Buffer.from(
+        [
+          `$errors = $null`,
+          `$src = [System.Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('${Buffer.from(script, 'utf-8').toString('base64')}'))`,
+          `$null = [System.Management.Automation.Language.Parser]::ParseInput($src, [ref]$null, [ref]$errors)`,
+          `if ($errors.Count -gt 0) { throw ($errors | Out-String) }`,
+          `Write-Output 'PS_PARSE_OK'`
+        ].join('; '),
+        'utf16le'
+      ).toString('base64');
+      const parseOut = execFileSync('powershell.exe', ['-NoProfile', '-NonInteractive', '-EncodedCommand', encoded], {
+        encoding: 'utf-8',
+        stdio: ['ignore', 'pipe', 'pipe']
+      });
+      assert.ok(parseOut.includes('PS_PARSE_OK'), `PowerShell syntax parse failed:\n${parseOut}`);
+    }
+  });
+
+  // Test 25: Unused standalone web preview server & HTML files are removed
+  await runTest('Standalone web preview server, HTML, script, and help entry are removed', async () => {
+    const repoRoot = path.resolve(__dirname, '..');
+    const cliSrc = path.join(repoRoot, 'src', 'terminal', 'cli.ts');
+    const tsNodeBin = require.resolve('ts-node/dist/bin.js');
+
+    const origLog = console.log;
+    const helpLines: string[] = [];
+    console.log = (...a: any[]) => helpLines.push(a.join(' '));
+    try {
+      printHelp('', '');
+    } finally {
+      console.log = origLog;
+    }
+    const helpText = helpLines.join('\n');
+    assert.ok(!helpText.includes('pokecode web'), 'Help must not list removed pokecode web command');
+    assert.strictEqual(
+      fs.existsSync(path.join(repoRoot, 'scripts', 'dev-preview-server.js')),
+      false,
+      'scripts/dev-preview-server.js must be removed'
+    );
+    assert.strictEqual(
+      fs.existsSync(path.join(repoRoot, 'media', 'preview.html')),
+      false,
+      'media/preview.html must be removed'
+    );
+
+    const isoHome = path.join(testDir, 'no_web_home');
+    fs.mkdirSync(isoHome, { recursive: true });
+    const webOut = execFileSync(process.execPath, [tsNodeBin, '--transpile-only', cliSrc, 'web'], {
+      env: {
+        ...process.env,
+        HOME: isoHome,
+        USERPROFILE: isoHome,
+        POKECODE_OFFLINE: '1',
+        POKECODE_NO_NOTIFY: '1',
+        PORT: '39123'
+      },
+      timeout: 15000,
+      encoding: 'utf-8'
+    });
+    assert.ok(!webOut.includes('Browser Preview is LIVE'), 'Must not start web preview server');
   });
 
 } finally {

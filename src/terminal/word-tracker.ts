@@ -12,6 +12,33 @@ import { getAsciiSpriteAsync } from './sprites';
 import { detectColorMode, visibleLength } from './ascii-renderer';
 import { detectTerminalContext, isTerminalAllowed, normalizeTargetFilter } from '../core/target-filter';
 
+function escapeXmlText(input: string): string {
+  return input
+    .replace(/[\u0000-\u0008\u000B\u000C\u000E-\u001F\u007F]/g, '')
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&apos;')
+    .replace(/[\u2018\u2019\u201A\u201B]/g, ch => `&#x${ch.charCodeAt(0).toString(16)};`);
+}
+
+export function buildWindowsToastScript(title: string, body: string): string {
+  const safeTitle = escapeXmlText(title);
+  const safeBody = escapeXmlText(body);
+  const xml = `<toast><visual><binding template="ToastText02"><text id="1">${safeTitle}</text><text id="2">${safeBody}</text></binding></visual></toast>`;
+  return [
+    'try {',
+    '  $null = [Windows.UI.Notifications.ToastNotificationManager, Windows.UI.Notifications, ContentType = WindowsRuntime]',
+    '  $null = [Windows.Data.Xml.Dom.XmlDocument, Windows.Data.Xml.Dom.XmlDocument, ContentType = WindowsRuntime]',
+    '  $xml = New-Object Windows.Data.Xml.Dom.XmlDocument',
+    `  $xml.LoadXml('${xml}')`,
+    '  $toast = [Windows.UI.Notifications.ToastNotification]::new($xml)',
+    "  [Windows.UI.Notifications.ToastNotificationManager]::CreateToastNotifier('{1AC14E77-02E7-4E5D-B744-2EB1AE5198B7}\\WindowsPowerShell\\v1.0\\powershell.exe').Show($toast)",
+    '} catch {}'
+  ].join('\n');
+}
+
 export const TYPE_RGB: Record<string, [number, number, number]> = {
   Normal: [190, 188, 168],
   Fire: [248, 128, 62],
@@ -826,12 +853,23 @@ export class WordTracker {
   }
 
   private sendDesktopNotification(pokemonName: string, level: number, isShiny: boolean): void {
+    if (process.env.POKECODE_NO_NOTIFY === '1') return;
     const title = `VS POKECODE: Wild ${pokemonName}!`;
     const shinyStr = isShiny ? ' [Shiny]' : '';
     const body = `A wild Lv.${level} ${pokemonName}${shinyStr} appeared! Run 'pokecode catch' to catch it.`;
 
     try {
-      if (process.platform === 'linux' && (process.env.DISPLAY || process.env.WAYLAND_DISPLAY)) {
+      if (process.platform === 'win32') {
+        const psScript = buildWindowsToastScript(title, body);
+        const encoded = Buffer.from(psScript, 'utf16le').toString('base64');
+        const child = execFile(
+          'powershell.exe',
+          ['-NoProfile', '-NonInteractive', '-WindowStyle', 'Hidden', '-EncodedCommand', encoded],
+          { windowsHide: true, timeout: 4000 },
+          () => {}
+        );
+        child.on('error', () => {});
+      } else if (process.platform === 'linux' && (process.env.DISPLAY || process.env.WAYLAND_DISPLAY)) {
         const child = execFile('notify-send', ['-t', '3500', title, body], () => {});
         child.on('error', () => {});
       } else if (process.platform === 'darwin') {
@@ -841,7 +879,7 @@ export class WordTracker {
         child.on('error', () => {});
       }
     } catch (_) {
-      // Silently ignore on headless/Windows environments
+      // Silently ignore on headless environments
     }
   }
 }

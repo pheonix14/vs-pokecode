@@ -364,16 +364,28 @@ export type ColorMode = 'truecolor' | '256' | 'none';
 /**
  * Detect terminal color capability cross-platform (Linux, macOS Terminal.app, iTerm2, Windows Terminal, CI/dumb).
  */
-export function detectColorMode(): ColorMode {
-  if (process.env.NO_COLOR !== undefined && process.env.NO_COLOR !== '') return 'none';
-  if (process.env.TERM === 'dumb') return 'none';
-  if (process.env.FORCE_COLOR === '3') return 'truecolor';
-  if (process.env.FORCE_COLOR === '0') return 'none';
+export interface ColorModeDetectionOptions {
+  platform?: NodeJS.Platform;
+  release?: string;
+  isTTY?: boolean;
+  env?: NodeJS.ProcessEnv;
+}
 
-  const colorTerm = (process.env.COLORTERM || '').toLowerCase();
+export function detectColorMode(opts: ColorModeDetectionOptions = {}): ColorMode {
+  const env = opts.env ?? process.env;
+  const platform = opts.platform ?? process.platform;
+  const release = opts.release ?? os.release();
+  const isTTY = opts.isTTY ?? Boolean(process.stdout.isTTY);
+
+  if (env.NO_COLOR !== undefined && env.NO_COLOR !== '') return 'none';
+  if (env.TERM === 'dumb') return 'none';
+  if (env.FORCE_COLOR === '3') return 'truecolor';
+  if (env.FORCE_COLOR === '0') return 'none';
+
+  const colorTerm = (env.COLORTERM || '').toLowerCase();
   if (colorTerm.includes('truecolor') || colorTerm.includes('24bit')) return 'truecolor';
 
-  const termProgram = (process.env.TERM_PROGRAM || '').toLowerCase();
+  const termProgram = (env.TERM_PROGRAM || '').toLowerCase();
   if (
     termProgram === 'vscode' ||
     termProgram === 'iterm.app' ||
@@ -385,16 +397,25 @@ export function detectColorMode(): ColorMode {
   ) {
     return 'truecolor';
   }
-  if (process.env.WT_SESSION || process.env.KONSOLE_VERSION) return 'truecolor';
+  if (env.WT_SESSION || env.KONSOLE_VERSION) return 'truecolor';
 
-  const term = (process.env.TERM || '').toLowerCase();
+  const term = (env.TERM || '').toLowerCase();
   if (term.includes('kitty') || term.includes('alacritty') || term.includes('ghostty') || term.includes('wezterm')) {
     return 'truecolor';
   }
   // Default macOS Terminal.app and classic xterm-256color support 256 colors reliably
   if (termProgram === 'apple_terminal' || term.includes('256color')) return '256';
+  // Windows 10 Creators Update (build 14931+) & Windows 11 conhost support 24-bit VT truecolor
+  if (platform === 'win32' && isTTY) {
+    const parts = release.split('.').map(n => parseInt(n, 10) || 0);
+    const major = parts[0] || 0;
+    const build = parts[2] || 0;
+    if (major > 10 || (major === 10 && build >= 14931)) {
+      return 'truecolor';
+    }
+  }
   // Fall back to 256-color if TTY looks modern, else plain ASCII when piped without FORCE_COLOR
-  if (process.stdout.isTTY) return '256';
+  if (isTTY) return '256';
   return 'truecolor';
 }
 
