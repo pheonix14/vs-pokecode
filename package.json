@@ -83,6 +83,16 @@
         "category": "VS POKECODE"
       },
       {
+        "command": "vs-pokecode.filterTargets",
+        "title": "Filter Active Terminals & Editor",
+        "category": "VS POKECODE"
+      },
+      {
+        "command": "vs-pokecode.showHelp",
+        "title": "Help & Command Guide",
+        "category": "VS POKECODE"
+      },
+      {
         "command": "vs-pokecode.exportSave",
         "title": "Export Trainer Save Data",
         "category": "VS POKECODE"

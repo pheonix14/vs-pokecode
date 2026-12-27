@@ -11,6 +11,7 @@ import { GameEngine } from '../src/core/game-engine';
 import { WordTracker } from '../src/terminal/word-tracker';
 import { PluginInstaller } from '../src/terminal/plugin-installer';
 import { printHelp, runFilterCommand } from '../src/terminal/commands';
+import { formatStatusBarSnapshot, buildHelpGuideHtml } from '../src/ui/hud-helpers';
 import { POKEMON_BY_ID } from '../src/data/pokemon-db';
 import {
   ALL_TARGETS,
@@ -458,6 +459,80 @@ try {
       console.error = origErr;
       process.exitCode = prevExit;
     }
+  });
+
+  // Test 13: Terminal->VSCode active encounter catch sync & HUD presentation helpers
+  await runTest('GameEngine catches synced terminal encounters and HUD helpers reflect filter & help', () => {
+    const encSyncDir = path.join(testDir, 'enc_sync');
+    const tracker = new WordTracker(encSyncDir);
+    const engine = new GameEngine({
+      onStateUpdate: () => {},
+      onEncounterSpawned: () => {},
+      onCatchSuccess: () => {},
+      onLevelUp: () => {},
+      onItemDrop: () => {},
+      onNotification: () => {}
+    }, encSyncDir);
+
+    // Give trainer a masterball on disk and write an active terminal encounter
+    const sm = new SaveManager(encSyncDir);
+    const tr = sm.loadTrainer();
+    tr.inventory['masterball'] = 1;
+    sm.saveNow(tr);
+
+    const pika = POKEMON_BY_ID.get(25)!;
+    fs.writeFileSync(
+      path.join(encSyncDir, 'active_encounter.json'),
+      JSON.stringify({
+        encounterId: 'term_enc_1',
+        pokemon: {
+          instanceId: 'term_pika_1',
+          speciesId: pika.id,
+          name: pika.name,
+          nickname: pika.name,
+          level: 5,
+          currentXp: 0,
+          xpToNextLevel: 100,
+          isShiny: false,
+          caughtAt: Date.now(),
+          types: pika.types,
+          spriteUrl: pika.spriteUrl,
+          stats: { ...pika.baseStats, maxHp: pika.baseStats.hp }
+        },
+        species: pika,
+        turnsRemaining: 4,
+        maxTurns: 4,
+        berryMultiplier: 1.0,
+        spawnedAt: Date.now(),
+        expiresAt: Date.now() + 60000
+      }),
+      'utf-8'
+    );
+
+    engine.syncFromDisk();
+    assert.ok(engine.getActiveEncounter() !== null, 'GameEngine sees active terminal encounter');
+    const caught = engine.throwBall('masterball');
+    assert.strictEqual(caught.success, true, 'VS Code catches synced terminal encounter');
+    assert.strictEqual(tracker.getActiveEncounter(), null, 'Catching in VS Code clears terminal active_encounter.json');
+    assert.ok(engine.getTrainer().party.some(p => p.instanceId === 'term_pika_1'), 'Caught terminal Pokemon in party');
+
+    const filteredBar = formatStatusBarSnapshot({
+      buddyName: 'Pikachu',
+      buddyLevel: 5,
+      streak: 0,
+      meterPct: 20,
+      vscodeActive: false,
+      filter: parseTargetFilterArgs(['powershell'])
+    });
+    assert.ok(filteredBar.text.includes('Filter'), 'Status bar indicates active filter when paused');
+    assert.strictEqual(filteredBar.isFiltered, true);
+
+    const helpHtml = buildHelpGuideHtml('powershell', false);
+    assert.ok(helpHtml.includes('pokecode filter'), 'Help HTML includes filter CLI reference');
+    assert.ok(helpHtml.includes('PowerShell'), 'Help HTML covers PowerShell');
+    assert.ok(helpHtml.includes('CMD'), 'Help HTML covers CMD');
+
+    engine.dispose();
   });
 
 } finally {
