@@ -9,6 +9,7 @@ import { SpawnEngine } from '../src/core/spawn-engine';
 import { EvolutionEngine } from '../src/core/evolution-engine';
 import { GameEngine } from '../src/core/game-engine';
 import { WordTracker } from '../src/terminal/word-tracker';
+import { PluginInstaller } from '../src/terminal/plugin-installer';
 import { POKEMON_BY_ID } from '../src/data/pokemon-db';
 import {
   ALL_TARGETS,
@@ -341,6 +342,70 @@ try {
     assert.strictEqual(engine.isActiveInVsCode(), true, 'GameEngine resumed when filter returned to all');
 
     engine.dispose();
+  });
+
+  // Test 11: Cross-shell PluginInstaller (PowerShell, CMD, Clink, Git Bash) without touching real user home
+  await runTest('PluginInstaller wires PowerShell, CMD/Clink, and Git Bash safely and uninstalls cleanly', () => {
+    const fakeHome = path.join(testDir, 'fake_home');
+    const fakeLocalAppData = path.join(fakeHome, 'AppData', 'Local');
+    const psProfileDir = path.join(fakeHome, 'Documents', 'WindowsPowerShell');
+    const psProfilePath = path.join(psProfileDir, 'Microsoft.PowerShell_profile.ps1');
+    const clinkDir = path.join(fakeLocalAppData, 'clink');
+
+    fs.mkdirSync(psProfileDir, { recursive: true });
+    fs.mkdirSync(clinkDir, { recursive: true });
+    const existingProfile = 'function scrcpy {\n  scrcpy.exe --hwdec=disabled @args\n}\n';
+    fs.writeFileSync(psProfilePath, existingProfile, 'utf-8');
+
+    const installer = new PluginInstaller({
+      homeDir: fakeHome,
+      localAppData: fakeLocalAppData,
+      platform: 'win32',
+      skipRegistry: true,
+      hasGitBash: true,
+      hasPwsh: true
+    });
+
+    const res = installer.installAll('auto');
+    assert.ok(res.installed.includes('powershell'), 'PowerShell installed');
+    assert.ok(res.installed.includes('cmd'), 'CMD installed');
+    assert.ok(res.installed.includes('bash'), 'Git Bash installed');
+
+    // Idempotent second install
+    installer.installAll('auto');
+
+    const updatedPsProfile = fs.readFileSync(psProfilePath, 'utf-8');
+    assert.ok(updatedPsProfile.includes('function scrcpy'), 'Preserves existing PowerShell profile code');
+    assert.strictEqual(
+      (updatedPsProfile.match(/pokecode\.plugin\.ps1/g) || []).length,
+      2,
+      'Does not duplicate PowerShell hook block on repeat install'
+    );
+
+    const psPlugin = fs.readFileSync(path.join(fakeHome, '.pokecode', 'pokecode.plugin.ps1'), 'utf-8');
+    assert.ok(psPlugin.includes('--shell=powershell'), 'PowerShell hook passes --shell=powershell');
+
+    const cmdPlugin = fs.readFileSync(path.join(fakeHome, '.pokecode', 'pokecode.plugin.cmd'), 'utf-8');
+    assert.ok(cmdPlugin.includes('POKECODE_SHELL=cmd'), 'CMD hook sets POKECODE_SHELL=cmd');
+    assert.ok(cmdPlugin.includes('CMDCMDLINE'), 'CMD hook guards non-interactive subshells');
+
+    const clinkScript = fs.readFileSync(path.join(clinkDir, 'pokecode.lua'), 'utf-8');
+    assert.ok(clinkScript.includes('--shell=cmd'), 'Clink script passes --shell=cmd');
+
+    const bashPlugin = fs.readFileSync(path.join(fakeHome, '.pokecode', 'pokecode.plugin.bash'), 'utf-8');
+    assert.ok(bashPlugin.includes('--shell=bash'), 'Bash hook passes --shell=bash');
+    assert.ok(fs.readFileSync(path.join(fakeHome, '.bash_profile'), 'utf-8').includes('.bashrc'));
+
+    const statusBefore = installer.getStatus();
+    assert.strictEqual(statusBefore.powershell, true);
+    assert.strictEqual(statusBefore.cmd, true);
+    assert.strictEqual(statusBefore.bash, true);
+
+    installer.uninstallAll();
+    const afterPsProfile = fs.readFileSync(psProfilePath, 'utf-8');
+    assert.ok(afterPsProfile.includes('function scrcpy'), 'Uninstall preserves existing profile content');
+    assert.ok(!afterPsProfile.includes('pokecode.plugin.ps1'), 'Uninstall removes pokecode PowerShell block');
+    assert.strictEqual(fs.existsSync(path.join(clinkDir, 'pokecode.lua')), false, 'Uninstall removes Clink script');
   });
 
 } finally {
