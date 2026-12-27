@@ -4,3 +4,6 @@ out/
 *.log
 .vscode-test/
 *.vsix
+.worktrees/
+.godmode/
+
