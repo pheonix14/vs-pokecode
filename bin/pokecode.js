@@ -610,6 +610,94 @@ var ITEMS_DATABASE = {
   }
 };
 
+// src/core/target-filter.ts
+var TERMINAL_TARGETS = [
+  "powershell",
+  "cmd",
+  "bash",
+  "zsh",
+  "fish",
+  "vscode-terminal"
+];
+var ALL_TARGETS = [
+  "powershell",
+  "cmd",
+  "bash",
+  "zsh",
+  "fish",
+  "vscode-ext",
+  "vscode-terminal"
+];
+var DEFAULT_TARGET_FILTER = {
+  mode: "all",
+  targets: [...ALL_TARGETS]
+};
+var VALID_TARGET_SET = new Set(ALL_TARGETS);
+var TARGET_ALIASES = {
+  powershell: ["powershell"],
+  ps: ["powershell"],
+  ps1: ["powershell"],
+  pwsh: ["powershell"],
+  cmd: ["cmd"],
+  "command-prompt": ["cmd"],
+  cmdprompt: ["cmd"],
+  bat: ["cmd"],
+  bash: ["bash"],
+  gitbash: ["bash"],
+  "git-bash": ["bash"],
+  sh: ["bash"],
+  zsh: ["zsh"],
+  fish: ["fish"],
+  vscode: ["vscode-ext", "vscode-terminal"],
+  code: ["vscode-ext", "vscode-terminal"],
+  "vscode-ext": ["vscode-ext"],
+  editor: ["vscode-ext"],
+  ext: ["vscode-ext"],
+  extension: ["vscode-ext"],
+  "vscode-terminal": ["vscode-terminal"],
+  vsterm: ["vscode-terminal"],
+  "vscode-term": ["vscode-terminal"],
+  terminals: [...TERMINAL_TARGETS],
+  terminal: [...TERMINAL_TARGETS],
+  "all-terminals": [...TERMINAL_TARGETS]
+};
+function dedupeTargets(targets) {
+  const seen = /* @__PURE__ */ new Set();
+  const out = [];
+  for (const t of targets) {
+    if (VALID_TARGET_SET.has(t) && !seen.has(t)) {
+      seen.add(t);
+      out.push(t);
+    }
+  }
+  return out;
+}
+function normalizeTargetFilter(raw) {
+  if (!raw || typeof raw !== "object") {
+    return { mode: "all", targets: [...ALL_TARGETS] };
+  }
+  const obj = raw;
+  if (obj.mode === "none") {
+    return { mode: "none", targets: [] };
+  }
+  if (obj.mode === "all") {
+    return { mode: "all", targets: [...ALL_TARGETS] };
+  }
+  if (obj.mode === "custom" && Array.isArray(obj.targets)) {
+    const clean = dedupeTargets(
+      obj.targets.filter((t) => typeof t === "string" && VALID_TARGET_SET.has(t))
+    );
+    if (clean.length === 0) {
+      return { mode: "none", targets: [] };
+    }
+    if (clean.length === ALL_TARGETS.length) {
+      return { mode: "all", targets: [...ALL_TARGETS] };
+    }
+    return { mode: "custom", targets: clean };
+  }
+  return { mode: "all", targets: [...ALL_TARGETS] };
+}
+
 // src/storage/save-manager.ts
 var CURRENT_VERSION = "1.0.0";
 var SaveManager = class {
@@ -637,7 +725,21 @@ var SaveManager = class {
   loadSettings() {
     const raw = this.fs.readJson("settings.json");
     if (raw) {
-      return raw;
+      const normalized = normalizeTargetFilter(raw.targetFilter);
+      const settings = {
+        soundEnabled: raw.soundEnabled ?? true,
+        volume: typeof raw.volume === "number" ? raw.volume : 0.7,
+        encounterRateMultiplier: typeof raw.encounterRateMultiplier === "number" ? raw.encounterRateMultiplier : 1,
+        notificationsEnabled: raw.notificationsEnabled ?? true,
+        theme: raw.theme || "gameboy",
+        autoThrowPokeball: raw.autoThrowPokeball ?? false,
+        spawnOnSave: raw.spawnOnSave ?? true,
+        targetFilter: normalized
+      };
+      if (!raw.targetFilter) {
+        this.fs.atomicWriteJson("settings.json", settings);
+      }
+      return settings;
     }
     const defaultSettings = {
       soundEnabled: true,
@@ -646,10 +748,24 @@ var SaveManager = class {
       notificationsEnabled: true,
       theme: "gameboy",
       autoThrowPokeball: false,
-      spawnOnSave: true
+      spawnOnSave: true,
+      targetFilter: { ...DEFAULT_TARGET_FILTER, targets: [...DEFAULT_TARGET_FILTER.targets] }
     };
     this.fs.atomicWriteJson("settings.json", defaultSettings);
     return defaultSettings;
+  }
+  saveSettings(settings) {
+    const normalized = {
+      ...settings,
+      targetFilter: normalizeTargetFilter(settings.targetFilter)
+    };
+    this.fs.atomicWriteJson("settings.json", normalized);
+    return normalized;
+  }
+  updateTargetFilter(filter) {
+    const current = this.loadSettings();
+    current.targetFilter = normalizeTargetFilter(filter);
+    return this.saveSettings(current);
   }
   /**
    * Debounced save to reduce disk writes during active typing sessions

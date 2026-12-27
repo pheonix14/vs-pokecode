@@ -1,7 +1,8 @@
 import { PokeFileSystem } from './file-system';
-import { TrainerProfile, GameSettings, PokemonInstance, PokedexEntry } from '../types';
+import { TrainerProfile, GameSettings, PokemonInstance, PokedexEntry, TargetFilterConfig } from '../types';
 import { POKEMON_DATABASE } from '../data/pokemon-db';
 import { ITEMS_DATABASE } from '../data/items';
+import { DEFAULT_TARGET_FILTER, normalizeTargetFilter } from '../core/target-filter';
 
 const CURRENT_VERSION = '1.0.0';
 
@@ -34,7 +35,21 @@ export class SaveManager {
   public loadSettings(): GameSettings {
     const raw = this.fs.readJson<GameSettings>('settings.json');
     if (raw) {
-      return raw;
+      const normalized = normalizeTargetFilter(raw.targetFilter);
+      const settings: GameSettings = {
+        soundEnabled: raw.soundEnabled ?? true,
+        volume: typeof raw.volume === 'number' ? raw.volume : 0.7,
+        encounterRateMultiplier: typeof raw.encounterRateMultiplier === 'number' ? raw.encounterRateMultiplier : 1.0,
+        notificationsEnabled: raw.notificationsEnabled ?? true,
+        theme: raw.theme || 'gameboy',
+        autoThrowPokeball: raw.autoThrowPokeball ?? false,
+        spawnOnSave: raw.spawnOnSave ?? true,
+        targetFilter: normalized
+      };
+      if (!raw.targetFilter) {
+        this.fs.atomicWriteJson('settings.json', settings);
+      }
+      return settings;
     }
     const defaultSettings: GameSettings = {
       soundEnabled: true,
@@ -43,10 +58,26 @@ export class SaveManager {
       notificationsEnabled: true,
       theme: 'gameboy',
       autoThrowPokeball: false,
-      spawnOnSave: true
+      spawnOnSave: true,
+      targetFilter: { ...DEFAULT_TARGET_FILTER, targets: [...DEFAULT_TARGET_FILTER.targets] }
     };
     this.fs.atomicWriteJson('settings.json', defaultSettings);
     return defaultSettings;
+  }
+
+  public saveSettings(settings: GameSettings): GameSettings {
+    const normalized: GameSettings = {
+      ...settings,
+      targetFilter: normalizeTargetFilter(settings.targetFilter)
+    };
+    this.fs.atomicWriteJson('settings.json', normalized);
+    return normalized;
+  }
+
+  public updateTargetFilter(filter: TargetFilterConfig): GameSettings {
+    const current = this.loadSettings();
+    current.targetFilter = normalizeTargetFilter(filter);
+    return this.saveSettings(current);
   }
 
   /**
