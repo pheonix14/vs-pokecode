@@ -7,22 +7,25 @@ INSTALL_DIR="${POKECODE_INSTALL_DIR:-$HOME/.pokecode/app}"
 BIN_DIR="${POKECODE_BIN_DIR:-$HOME/.local/bin}"
 ENABLE_PLUGIN=1
 INSTALL_VSCODE=1
+TARGET_FILTER="all"
 
 for arg in "$@"; do
   case "$arg" in
     --no-plugin) ENABLE_PLUGIN=0 ;;
     --no-vscode) INSTALL_VSCODE=0 ;;
+    --target=*) TARGET_FILTER="${arg#--target=}" ;;
     --help|-h)
       cat <<'EOF'
-VS POKECODE Installer (Linux / macOS / WSL)
+VS POKECODE Installer (Linux / macOS / WSL / Git Bash)
 
 Usage:
   curl -fsSL https://raw.githubusercontent.com/pheonix14/vs-pokecode/master/install.sh | bash
   curl -fsSL https://raw.githubusercontent.com/pheonix14/vs-pokecode/master/install.sh | bash -s -- [options]
 
 Options:
-  --no-plugin   Do not add shell hooks (bash/zsh/fish)
-  --no-vscode   Skip installing the VS Code extension (.vsix)
+  --target=<list>  Set initial filter target (all, terminals, bash, zsh, fish, vscode, etc.)
+  --no-plugin      Do not add shell hooks
+  --no-vscode      Skip installing the VS Code extension (.vsix)
 EOF
       exit 0
       ;;
@@ -77,9 +80,9 @@ chmod +x "$INSTALL_DIR/bin/pokecode.js"
 ln -sf "$INSTALL_DIR/bin/pokecode.js" "$BIN_DIR/pokecode"
 echo "    Linked $BIN_DIR/pokecode -> $INSTALL_DIR/bin/pokecode.js"
 
-# 4. Enable shell hooks for bash / zsh / fish
+# 4. Enable shell hooks and initial target filter
 if [ "$ENABLE_PLUGIN" -eq 1 ]; then
-  "$BIN_DIR/pokecode" on || echo "Warning: Could not auto-enable shell plugin; run 'pokecode on' later."
+  "$BIN_DIR/pokecode" on "--target=$TARGET_FILTER" || echo "Warning: Could not auto-enable shell plugin; run 'pokecode on' later."
 fi
 
 # 5. Optionally install VS Code extension (.vsix) from latest GitHub release
@@ -111,5 +114,6 @@ esac
 
 echo ""
 echo "==> VS POKECODE installed successfully!"
-echo "    Try: pokecode ascii pikachu"
+echo "    Try: pokecode filter"
+echo "    Or:  pokecode help"
 echo "    Or:  pokecode doctor"

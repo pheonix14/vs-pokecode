@@ -1,6 +1,6 @@
 import * as vscode from 'vscode';
-import * as path from 'path';
 import { GameEngine } from '../core/game-engine';
+import { parseTargetFilterArgs } from '../core/target-filter';
 import { WebviewMessage } from '../types';
 
 export class PokeWebviewProvider implements vscode.WebviewViewProvider {
@@ -50,6 +50,24 @@ export class PokeWebviewProvider implements vscode.WebviewViewProvider {
           if (message.payload?.instanceId) {
             this.gameEngine.setBuddy(message.payload.instanceId);
           }
+          break;
+        case 'SET_FILTER':
+          if (Array.isArray(message.payload?.args)) {
+            try {
+              const next = parseTargetFilterArgs(
+                message.payload.args,
+                this.gameEngine.getTargetFilter()
+              );
+              this.gameEngine.setTargetFilter(next);
+            } catch (err: any) {
+              vscode.window.showWarningMessage(err?.message || 'Invalid filter target');
+            }
+          } else {
+            vscode.commands.executeCommand('vs-pokecode.filterTargets');
+          }
+          break;
+        case 'OPEN_HELP':
+          vscode.commands.executeCommand('vs-pokecode.showHelp');
           break;
         case 'DEBUG_SPAWN':
           this.gameEngine.forceSpawn();
@@ -114,6 +132,31 @@ export class PokeWebviewProvider implements vscode.WebviewViewProvider {
         <div class="meter-bar-track">
           <div id="meter-bar-fill" class="meter-bar-fill" style="width: 0%"></div>
         </div>
+      </div>
+
+      <!-- Target Filter & Help Bar -->
+      <div class="filter-bar-row">
+        <button id="btn-filter-targets" class="filter-pill-btn" title="Filter active terminals and VS Code">
+          Target: <span id="filter-status-label">ALL</span>
+        </button>
+        <button id="btn-open-help" class="help-pill-btn" title="Quick Help &amp; Filter Controls">?</button>
+      </div>
+      <div id="help-filter-drawer" class="help-drawer hidden">
+        <div class="help-drawer-title">RUN POKECODE ON:</div>
+        <div class="quick-filter-grid">
+          <button class="quick-filter-btn" data-filter="all">All</button>
+          <button class="quick-filter-btn" data-filter="vscode">VS Code</button>
+          <button class="quick-filter-btn" data-filter="terminals">Terminals</button>
+          <button class="quick-filter-btn" data-filter="powershell">PowerShell</button>
+          <button class="quick-filter-btn" data-filter="cmd">CMD</button>
+          <button class="quick-filter-btn" data-filter="bash">Bash</button>
+          <button class="quick-filter-btn" data-filter="none">Pause</button>
+          <button id="btn-filter-picker" class="quick-filter-btn">Picker...</button>
+        </div>
+        <div class="help-cli-hint">
+          CLI: <code>pokecode filter</code> | <code>pokecode help</code> | <code>pokecode doctor</code>
+        </div>
+        <button id="btn-full-help" class="secondary-btn" style="width: 100%; margin-top: 6px;">Open Full Help Guide</button>
       </div>
     </header>
 

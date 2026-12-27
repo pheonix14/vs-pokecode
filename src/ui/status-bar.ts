@@ -1,5 +1,6 @@
 import * as vscode from 'vscode';
 import { GameEngine } from '../core/game-engine';
+import { formatStatusBarSnapshot } from './hud-helpers';
 
 export class PokeStatusBar {
   private statusBarItem: vscode.StatusBarItem;
@@ -21,27 +22,23 @@ export class PokeStatusBar {
     const encounter = this.gameEngine.getActiveEncounter();
     const stats = this.gameEngine.getTypingStats();
 
-    if (encounter && encounter.status === 'ACTIVE') {
-      this.statusBarItem.text = `$(zap) Wild ${encounter.species.name} appeared! Catch it!`;
-      this.statusBarItem.backgroundColor = new vscode.ThemeColor('statusBarItem.warningBackground');
-      this.statusBarItem.tooltip = `Click to battle & catch ${encounter.species.name}!`;
-      return;
-    }
+    const snap = formatStatusBarSnapshot({
+      buddyName: buddy?.nickname || '',
+      buddyLevel: buddy?.level || 0,
+      streak: stats.currentStreak,
+      wpm: stats.wpm,
+      multiplier: stats.multiplier,
+      meterPct: Math.round(stats.encounterMeter),
+      activeEncounterName: encounter && encounter.status === 'ACTIVE' ? encounter.species.name : undefined,
+      vscodeActive: this.gameEngine.isActiveInVsCode(),
+      filter: this.gameEngine.getTargetFilter()
+    });
 
-    this.statusBarItem.backgroundColor = undefined;
-    const buddyName = buddy ? `${buddy.nickname} Lv.${buddy.level}` : 'No Buddy';
-    const streakText = stats.currentStreak > 5 ? `Streak: ${stats.currentStreak}x` : '';
-    const meterPct = Math.round(stats.encounterMeter);
-
-    this.statusBarItem.text = `$(hubot) ${buddyName} ${streakText ? `| ${streakText} ` : ''}| Encounter: ${meterPct}%`;
-    this.statusBarItem.tooltip = [
-      `VS POKECODE Status`,
-      `Buddy: ${buddy?.name || 'None'} (Level ${buddy?.level || 0})`,
-      `Streak: ${stats.currentStreak} (Multiplier: ${stats.multiplier.toFixed(1)}x)`,
-      `Typing Speed: ${stats.wpm} WPM`,
-      `Wild Encounter Meter: ${meterPct}%`,
-      `Click to open Pokemon Trainer Panel`
-    ].join('\n');
+    this.statusBarItem.text = snap.text;
+    this.statusBarItem.tooltip = snap.tooltip;
+    this.statusBarItem.backgroundColor = snap.isWarning
+      ? new vscode.ThemeColor('statusBarItem.warningBackground')
+      : undefined;
   }
 
   public dispose(): void {

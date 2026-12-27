@@ -1,7 +1,10 @@
+import * as fs from 'fs';
+import * as path from 'path';
 import { PokeFileSystem } from './file-system';
-import { TrainerProfile, GameSettings, PokemonInstance, PokedexEntry } from '../types';
+import { TrainerProfile, GameSettings, PokemonInstance, PokedexEntry, TargetFilterConfig } from '../types';
 import { POKEMON_DATABASE } from '../data/pokemon-db';
 import { ITEMS_DATABASE } from '../data/items';
+import { DEFAULT_TARGET_FILTER, normalizeTargetFilter } from '../core/target-filter';
 
 const CURRENT_VERSION = '1.0.0';
 
@@ -18,12 +21,27 @@ export class SaveManager {
   }
 
   /**
-   * Load or initialize trainer profile
+   * Load or initialize trainer profile (recovers from backup if trainer.json is corrupt)
    */
   public loadTrainer(): TrainerProfile {
-    const raw = this.fs.readJson<TrainerProfile>('trainer.json');
-    if (raw && raw.version) {
-      return this.migrateTrainer(raw);
+    const res = this.fs.readJsonDetailed<TrainerProfile>('trainer.json');
+    if (res.status === 'ok' && res.data && res.data.version) {
+      return this.migrateTrainer(res.data);
+    }
+    if (res.status === 'corrupt' || (res.status === 'ok' && !res.data?.version)) {
+      const recovered = this.fs.readLatestValidBackup<TrainerProfile>('trainer');
+      if (recovered && recovered.version) {
+        const migrated = this.migrateTrainer(recovered);
+        this.fs.atomicWriteJson('trainer.json', migrated);
+        return migrated;
+      }
+      // Preserve corrupt file for inspection rather than silently wiping
+      try {
+        const corruptPath = path.join(this.fs.getBaseDir(), 'trainer.json');
+        if (fs.existsSync(corruptPath)) {
+          fs.renameSync(corruptPath, `${corruptPath}.corrupt.${Date.now()}`);
+        }
+      } catch (_) {}
     }
     return this.createNewTrainer();
   }
@@ -32,9 +50,24 @@ export class SaveManager {
    * Load or initialize game settings
    */
   public loadSettings(): GameSettings {
-    const raw = this.fs.readJson<GameSettings>('settings.json');
-    if (raw) {
-      return raw;
+    const res = this.fs.readJsonDetailed<GameSettings>('settings.json');
+    if (res.status === 'ok' && res.data) {
+      const raw = res.data;
+      const normalized = normalizeTargetFilter(raw.targetFilter);
+      const settings: GameSettings = {
+        soundEnabled: raw.soundEnabled ?? true,
+        volume: typeof raw.volume === 'number' ? raw.volume : 0.7,
+        encounterRateMultiplier: typeof raw.encounterRateMultiplier === 'number' ? raw.encounterRateMultiplier : 1.0,
+        notificationsEnabled: raw.notificationsEnabled ?? true,
+        theme: raw.theme || 'gameboy',
+        autoThrowPokeball: raw.autoThrowPokeball ?? false,
+        spawnOnSave: raw.spawnOnSave ?? true,
+        targetFilter: normalized
+      };
+      if (!raw.targetFilter) {
+        this.fs.atomicWriteJson('settings.json', settings);
+      }
+      return settings;
     }
     const defaultSettings: GameSettings = {
       soundEnabled: true,
@@ -43,10 +76,26 @@ export class SaveManager {
       notificationsEnabled: true,
       theme: 'gameboy',
       autoThrowPokeball: false,
-      spawnOnSave: true
+      spawnOnSave: true,
+      targetFilter: { ...DEFAULT_TARGET_FILTER, targets: [...DEFAULT_TARGET_FILTER.targets] }
     };
     this.fs.atomicWriteJson('settings.json', defaultSettings);
     return defaultSettings;
+  }
+
+  public saveSettings(settings: GameSettings): GameSettings {
+    const normalized: GameSettings = {
+      ...settings,
+      targetFilter: normalizeTargetFilter(settings.targetFilter)
+    };
+    this.fs.atomicWriteJson('settings.json', normalized);
+    return normalized;
+  }
+
+  public updateTargetFilter(filter: TargetFilterConfig): GameSettings {
+    const current = this.loadSettings();
+    current.targetFilter = normalizeTargetFilter(filter);
+    return this.saveSettings(current);
   }
 
   /**
@@ -72,12 +121,32 @@ export class SaveManager {
     trainer.updatedAt = Date.now();
     this.fs.atomicWriteJson('trainer.json', trainer);
     if (settings) {
-      this.fs.atomicWriteJson('settings.json', settings);
+      this.saveSettings(settings);
     }
     // Periodically make backups (e.g. 5% chance or on level up)
     if (Math.random() < 0.05) {
       this.fs.createBackup('trainer.json');
     }
+  }
+
+  /**
+   * Read latest trainer from disk only if it exists and is newer than last known timestamp/mtime.
+   */
+  public readNewerTrainerFromDisk(
+    lastSyncedUpdatedAt: number,
+    lastKnownMtimeMs = 0
+  ): TrainerProfile | null {
+    const mtime = this.fs.getFileMtimeMs('trainer.json');
+    const res = this.fs.readJsonDetailed<TrainerProfile>('trainer.json');
+    if (
+      res.status === 'ok' &&
+      res.data &&
+      res.data.version &&
+      ((res.data.updatedAt || 0) > lastSyncedUpdatedAt || (mtime > 0 && mtime > lastKnownMtimeMs))
+    ) {
+      return this.migrateTrainer(res.data);
+    }
+    return null;
   }
 
   /**

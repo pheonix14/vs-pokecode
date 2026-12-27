@@ -651,3 +651,85 @@ body {
 .hidden {
   display: none !important;
 }
+
+.filter-bar-row {
+  display: flex;
+  gap: 6px;
+  margin-top: 8px;
+}
+
+.filter-pill-btn, .help-pill-btn {
+  background: var(--surface-alt);
+  border: 1px solid var(--border);
+  color: var(--accent);
+  border-radius: 5px;
+  padding: 4px 8px;
+  font-size: 10px;
+  font-weight: 700;
+  cursor: pointer;
+}
+
+.filter-pill-btn {
+  flex: 1;
+  text-align: left;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.filter-pill-btn.is-paused {
+  color: var(--yellow);
+  border-color: rgba(245, 158, 11, 0.5);
+}
+
+.help-pill-btn {
+  width: 26px;
+  text-align: center;
+}
+
+.help-drawer {
+  margin-top: 8px;
+  padding: 8px;
+  background: #10131e;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+}
+
+.help-drawer-title {
+  font-size: 9px;
+  font-weight: 700;
+  color: var(--text-dim);
+  margin-bottom: 6px;
+}
+
+.quick-filter-grid {
+  display: grid;
+  grid-template-columns: repeat(4, 1fr);
+  gap: 4px;
+}
+
+.quick-filter-btn {
+  background: var(--surface-alt);
+  border: 1px solid var(--border);
+  color: var(--text-main);
+  border-radius: 4px;
+  padding: 4px 2px;
+  font-size: 9px;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.quick-filter-btn.active {
+  border-color: var(--green);
+  color: var(--green);
+}
+
+.help-cli-hint {
+  margin-top: 6px;
+  font-size: 9px;
+  color: var(--text-dim);
+}
+
+.help-cli-hint code {
+  color: var(--yellow);
+}

@@ -147,6 +147,22 @@ export interface TrainerProfile {
   version: string;
 }
 
+export type TargetEnvironment =
+  | 'powershell'
+  | 'cmd'
+  | 'bash'
+  | 'zsh'
+  | 'fish'
+  | 'vscode-ext'
+  | 'vscode-terminal';
+
+export type TargetFilterMode = 'all' | 'custom' | 'none';
+
+export interface TargetFilterConfig {
+  mode: TargetFilterMode;
+  targets: TargetEnvironment[];
+}
+
 export interface GameSettings {
   soundEnabled: boolean;
   volume: number;
@@ -155,6 +171,7 @@ export interface GameSettings {
   theme: 'gameboy' | 'modern-dark' | 'retro-neon' | 'cyberpunk';
   autoThrowPokeball: boolean;
   spawnOnSave: boolean;
+  targetFilter?: TargetFilterConfig;
 }
 
 export interface WebviewMessage {
@@ -166,6 +183,8 @@ export interface WebviewMessage {
     | 'FEED_BERRY'
     | 'FLEE'
     | 'SET_BUDDY'
+    | 'SET_FILTER'
+    | 'OPEN_HELP'
     | 'LEVEL_UP'
     | 'EVOLVE'
     | 'PLAY_SOUND'

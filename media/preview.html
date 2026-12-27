@@ -100,6 +100,31 @@
             <div id="meter-bar-fill" class="meter-bar-fill" style="width: 0%"></div>
           </div>
         </div>
+
+        <!-- Target Filter & Help Bar -->
+        <div class="filter-bar-row">
+          <button id="btn-filter-targets" class="filter-pill-btn" title="Filter active terminals and VS Code">
+            Target: <span id="filter-status-label">ALL</span>
+          </button>
+          <button id="btn-open-help" class="help-pill-btn" title="Quick Help &amp; Filter Controls">?</button>
+        </div>
+        <div id="help-filter-drawer" class="help-drawer hidden">
+          <div class="help-drawer-title">RUN POKECODE ON:</div>
+          <div class="quick-filter-grid">
+            <button class="quick-filter-btn" data-filter="all">All</button>
+            <button class="quick-filter-btn" data-filter="vscode">VS Code</button>
+            <button class="quick-filter-btn" data-filter="terminals">Terminals</button>
+            <button class="quick-filter-btn" data-filter="powershell">PowerShell</button>
+            <button class="quick-filter-btn" data-filter="cmd">CMD</button>
+            <button class="quick-filter-btn" data-filter="bash">Bash</button>
+            <button class="quick-filter-btn" data-filter="none">Pause</button>
+            <button id="btn-filter-picker" class="quick-filter-btn">Picker...</button>
+          </div>
+          <div class="help-cli-hint">
+            CLI: <code>pokecode filter</code> | <code>pokecode help</code> | <code>pokecode doctor</code>
+          </div>
+          <button id="btn-full-help" class="secondary-btn" style="width: 100%; margin-top: 6px;">Open Full Help Guide</button>
+        </div>
       </header>
 
       <!-- Navigation Tabs -->
@@ -295,6 +320,7 @@ function spawnLegendary() {
     };
 
     let simActiveEncounter = null;
+    let simFilter = { mode: 'all', targets: ['powershell', 'cmd', 'bash', 'zsh', 'fish', 'vscode-ext', 'vscode-terminal'] };
 
     const ROSTER = [
       { id: 4, name: 'Charmander', types: ['Fire'], rarity: 'COMMON', rate: 75 },
@@ -306,10 +332,13 @@ function spawnLegendary() {
     ];
 
     function broadcastSimState() {
+      const vscodeActive = simFilter.mode === 'all' || (simFilter.mode === 'custom' && simFilter.targets.includes('vscode-ext'));
       window.postMessage({
         type: 'STATE_UPDATE',
         payload: {
           trainer: simTrainer,
+          targetFilter: simFilter,
+          vscodeActive: vscodeActive,
           typingStats: simTyping,
           activeEncounter: simActiveEncounter,
           buddy: simTrainer.party[0],
@@ -407,6 +436,16 @@ function spawnLegendary() {
         broadcastSimState();
       } else if (ev.data && ev.data.type === 'DEBUG_SPAWN') {
         triggerWildSpawn();
+      } else if (ev.data && ev.data.type === 'SET_FILTER' && Array.isArray(ev.data.payload?.args)) {
+        const arg = ev.data.payload.args[0];
+        if (arg === 'all') simFilter = { mode: 'all', targets: ['powershell', 'cmd', 'bash', 'zsh', 'fish', 'vscode-ext', 'vscode-terminal'] };
+        else if (arg === 'none') simFilter = { mode: 'none', targets: [] };
+        else if (arg === 'vscode') simFilter = { mode: 'custom', targets: ['vscode-ext', 'vscode-terminal'] };
+        else if (arg === 'terminals') simFilter = { mode: 'custom', targets: ['powershell', 'cmd', 'bash', 'zsh', 'fish', 'vscode-terminal'] };
+        else simFilter = { mode: 'custom', targets: [arg] };
+        broadcastSimState();
+      } else if (ev.data && ev.data.type === 'OPEN_HELP') {
+        alert('In VS Code, this opens the full VS POKECODE Help & Guide panel! Run "pokecode help" in your terminal for CLI docs.');
       }
     });
 

@@ -2,7 +2,7 @@
   "name": "vs-pokecode",
   "displayName": "VS POKECODE",
   "description": "Spawn, battle, catch, and evolve Pokémon in real-time as you type code in VS Code!",
-  "version": "0.3.0",
+  "version": "0.4.0",
   "publisher": "pokecode",
   "engines": {
     "vscode": "^1.85.0",
@@ -83,6 +83,16 @@
         "category": "VS POKECODE"
       },
       {
+        "command": "vs-pokecode.filterTargets",
+        "title": "Filter Active Terminals & Editor",
+        "category": "VS POKECODE"
+      },
+      {
+        "command": "vs-pokecode.showHelp",
+        "title": "Help & Command Guide",
+        "category": "VS POKECODE"
+      },
+      {
         "command": "vs-pokecode.exportSave",
         "title": "Export Trainer Save Data",
         "category": "VS POKECODE"
@@ -130,7 +140,7 @@
   "scripts": {
     "build:ext": "esbuild ./src/extension.ts --bundle --outfile=dist/extension.js --external:vscode --format=cjs --platform=node",
     "build:cli": "esbuild ./src/terminal/cli.ts --bundle --outfile=bin/pokecode.js --format=cjs --platform=node",
-    "build": "npm run build:ext && npm run build:cli && chmod +x bin/pokecode.js",
+    "build": "npm run build:ext && npm run build:cli && node -e \"try{require('fs').chmodSync('bin/pokecode.js',0o755)}catch(e){}\"",
     "watch": "esbuild ./src/extension.ts --bundle --outfile=dist/extension.js --external:vscode --format=cjs --platform=node --watch",
     "vscode:prepublish": "npm run build",
     "package": "vsce package --no-dependencies --allow-missing-repository",

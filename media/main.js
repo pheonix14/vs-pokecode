@@ -126,6 +126,12 @@
   const elDexCount = document.getElementById('dex-count');
   const elInventoryGrid = document.getElementById('inventory-grid');
   const elToast = document.getElementById('toast');
+  const elFilterStatusLabel = document.getElementById('filter-status-label');
+  const elBtnFilterTargets = document.getElementById('btn-filter-targets');
+  const elBtnOpenHelp = document.getElementById('btn-open-help');
+  const elHelpFilterDrawer = document.getElementById('help-filter-drawer');
+  const elBtnFilterPicker = document.getElementById('btn-filter-picker');
+  const elBtnFullHelp = document.getElementById('btn-full-help');
 
   // Tab Switching
   document.querySelectorAll('.tab-btn').forEach(btn => {
@@ -176,6 +182,39 @@
     });
   }
 
+  if (elBtnOpenHelp && elHelpFilterDrawer) {
+    elBtnOpenHelp.addEventListener('click', () => {
+      elHelpFilterDrawer.classList.toggle('hidden');
+    });
+  }
+
+  if (elBtnFilterTargets && elHelpFilterDrawer) {
+    elBtnFilterTargets.addEventListener('click', () => {
+      elHelpFilterDrawer.classList.toggle('hidden');
+    });
+  }
+
+  document.querySelectorAll('.quick-filter-btn[data-filter]').forEach(btn => {
+    btn.addEventListener('click', () => {
+      vscode.postMessage({
+        type: 'SET_FILTER',
+        payload: { args: [btn.dataset.filter] }
+      });
+    });
+  });
+
+  if (elBtnFilterPicker) {
+    elBtnFilterPicker.addEventListener('click', () => {
+      vscode.postMessage({ type: 'SET_FILTER' });
+    });
+  }
+
+  if (elBtnFullHelp) {
+    elBtnFullHelp.addEventListener('click', () => {
+      vscode.postMessage({ type: 'OPEN_HELP' });
+    });
+  }
+
   // Toast Helper
   function showToast(message, duration = 3000) {
     if (!elToast) return;
@@ -213,7 +252,36 @@
     if (!state) return;
     currentState = state;
 
-    const { trainer, typingStats, activeEncounter, buddy, inventoryItems } = state;
+    const { trainer, typingStats, activeEncounter, buddy, inventoryItems, targetFilter, vscodeActive } = state;
+
+    if (elFilterStatusLabel && targetFilter) {
+      if (targetFilter.mode === 'all') {
+        elFilterStatusLabel.textContent = 'ALL';
+      } else if (targetFilter.mode === 'none') {
+        elFilterStatusLabel.textContent = 'PAUSED';
+      } else {
+        elFilterStatusLabel.textContent = (targetFilter.targets || []).join(', ');
+      }
+      if (elBtnFilterTargets) {
+        elBtnFilterTargets.classList.toggle('is-paused', vscodeActive === false);
+      }
+      document.querySelectorAll('.quick-filter-btn[data-filter]').forEach(btn => {
+        const key = btn.dataset.filter;
+        const tList = Array.isArray(targetFilter.targets) ? targetFilter.targets : [];
+        const isTerminals =
+          targetFilter.mode === 'custom' &&
+          tList.length === 6 &&
+          !tList.includes('vscode-ext') &&
+          ['powershell', 'cmd', 'bash', 'zsh', 'fish', 'vscode-terminal'].every(t => tList.includes(t));
+        const active =
+          (key === 'all' && targetFilter.mode === 'all') ||
+          (key === 'none' && targetFilter.mode === 'none') ||
+          (key === 'terminals' && isTerminals) ||
+          (targetFilter.mode === 'custom' && tList.length === 1 && tList[0] === key) ||
+          (key === 'vscode' && targetFilter.mode === 'custom' && tList.length === 2 && tList.includes('vscode-ext') && tList.includes('vscode-terminal'));
+        btn.classList.toggle('active', Boolean(active));
+      });
+    }
 
     // 1. Trainer HUD
     if (trainer) {

@@ -3,12 +3,14 @@ import * as path from 'path';
 import * as os from 'os';
 import { execFile } from 'child_process';
 import { SaveManager } from '../storage/save-manager';
+import { atomicWriteJsonSync } from '../storage/file-system';
 import { SpawnEngine } from '../core/spawn-engine';
 import { EvolutionEngine } from '../core/evolution-engine';
 import { ITEMS_DATABASE } from '../data/items';
-import { PokemonInstance, PokemonSpecies } from '../types';
+import { PokemonInstance, PokemonSpecies, TargetFilterConfig } from '../types';
 import { getAsciiSpriteAsync } from './sprites';
 import { detectColorMode, visibleLength } from './ascii-renderer';
+import { detectTerminalContext, isTerminalAllowed, normalizeTargetFilter } from '../core/target-filter';
 
 export const TYPE_RGB: Record<string, [number, number, number]> = {
   Normal: [190, 188, 168],
@@ -181,15 +183,15 @@ export class WordTracker {
   private evolutionEngine: EvolutionEngine;
   private activeSpawn = false;
 
-  constructor() {
-    this.pokeDir = path.join(os.homedir(), '.pokecode');
+  constructor(customBaseDir?: string) {
+    this.pokeDir = customBaseDir || path.join(os.homedir(), '.pokecode');
     if (!fs.existsSync(this.pokeDir)) {
       fs.mkdirSync(this.pokeDir, { recursive: true });
     }
     this.sessionFile = path.join(this.pokeDir, 'terminal_session.json');
     this.activeFile = path.join(this.pokeDir, 'active_encounter.json');
     this.spawnLockFile = path.join(this.pokeDir, 'spawn.lock');
-    this.saveManager = new SaveManager();
+    this.saveManager = new SaveManager(customBaseDir);
     this.spawnEngine = new SpawnEngine();
     this.evolutionEngine = new EvolutionEngine();
     this.session = this.loadSession();
@@ -197,14 +199,8 @@ export class WordTracker {
 
   private atomicWriteJson(target: string, data: unknown): void {
     try {
-      const tmp = `${target}.${process.pid}.${Date.now()}.tmp`;
-      fs.writeFileSync(tmp, JSON.stringify(data, null, 2), 'utf-8');
-      fs.renameSync(tmp, target);
-    } catch (_) {
-      try {
-        fs.writeFileSync(target, JSON.stringify(data, null, 2), 'utf-8');
-      } catch (__) {}
-    }
+      atomicWriteJsonSync(target, data);
+    } catch (_) {}
   }
 
   private acquireSpawnLock(staleMs = 10000): boolean {
@@ -314,6 +310,18 @@ export class WordTracker {
     this.saveSession();
   }
 
+  public getFilter(): TargetFilterConfig {
+    const settings = this.saveManager.loadSettings();
+    return normalizeTargetFilter(settings.targetFilter);
+  }
+
+  public setFilter(filter: TargetFilterConfig): TargetFilterConfig {
+    const saved = this.saveManager.updateTargetFilter(filter);
+    const norm = normalizeTargetFilter(saved.targetFilter);
+    this.setEnabled(norm.mode !== 'none');
+    return norm;
+  }
+
   public setTargetWords(count: number): void {
     this.session = this.loadSession();
     this.session.targetWords = Math.max(1, count);
@@ -352,7 +360,10 @@ export class WordTracker {
    * Always spawns at most ONE wild Pokemon per trigger, respects cooldowns and active encounters,
    * and coordinates via an atomic lock file so concurrent hooks never double-spawn.
    */
-  public async processInput(text: string): Promise<boolean> {
+  public async processInput(
+    text: string,
+    options?: { shell?: string; env?: Record<string, string | undefined> }
+  ): Promise<boolean> {
     if (!text) return false;
 
     const trimmed = text.trim();
@@ -364,9 +375,15 @@ export class WordTracker {
     const wordCount = words.length;
     if (wordCount === 0) return false;
 
-    // Reload latest persisted state so multiple terminals/hooks never drift
+    // Reload latest persisted state & filter so multiple terminals/hooks never drift
     this.session = this.loadSession();
     if (!this.session.enabled) return false;
+
+    const filter = this.getFilter();
+    const ctx = detectTerminalContext(options?.env ?? process.env, options?.shell);
+    if (!isTerminalAllowed(filter, ctx)) {
+      return false;
+    }
 
     this.session.wordsTyped += wordCount;
     this.session.totalWords += wordCount;

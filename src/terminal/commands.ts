@@ -1,6 +1,17 @@
 import { WordTracker, formatDuration, TYPE_RGB, rgbFg } from './word-tracker';
 import { SaveManager } from '../storage/save-manager';
 import { POKEMON_DATABASE } from '../data/pokemon-db';
+import { PluginInstaller } from './plugin-installer';
+import { TargetFilterConfig } from '../types';
+import {
+  ALL_TARGETS,
+  TargetFilterParseError,
+  detectTerminalContext,
+  formatTargetFilterSummary,
+  isTerminalAllowed,
+  isVsCodeExtensionAllowed,
+  parseTargetFilterArgs
+} from '../core/target-filter';
 import {
   AsciiStyle,
   detectColorMode,
@@ -22,8 +33,66 @@ export const C = {
   white: '\x1b[37m'
 };
 
-export function printHelp(banner = ''): void {
+export function printHelp(banner = '', topic?: string): void {
   if (banner) console.log(banner);
+  const t = (topic || '').trim().toLowerCase();
+
+  if (t === 'filter' || t === 'only' || t === 'targets') {
+    console.log(`${C.bold}${C.cyan}VS POKECODE - TERMINAL & EDITOR FILTER GUIDE${C.reset}\n`);
+    console.log(`  Control exactly where VS POKECODE runs in real time (changes sync instantly across`);
+    console.log(`  PowerShell, Windows CMD, Git Bash, Zsh, Fish, and VS Code).\n`);
+    console.log(`${C.bold}USAGE:${C.reset}`);
+    console.log(`  ${C.green}pokecode filter${C.reset}                      Show active filter, terminal context & hook status`);
+    console.log(`  ${C.green}pokecode filter all${C.reset}                  Run everywhere (all terminals + VS Code)`);
+    console.log(`  ${C.green}pokecode filter terminals${C.reset}            Run on all terminals only (pause VS Code editor)`);
+    console.log(`  ${C.green}pokecode filter powershell${C.reset}           Run on PowerShell only`);
+    console.log(`  ${C.green}pokecode filter cmd${C.reset}                  Run on Windows Command Prompt (CMD) only`);
+    console.log(`  ${C.green}pokecode filter bash${C.reset}                 Run on Bash / Git Bash only`);
+    console.log(`  ${C.green}pokecode filter vscode${C.reset}               Run inside VS Code only (editor + VS Code terminal)`);
+    console.log(`  ${C.green}pokecode filter powershell cmd${C.reset}       Run on multiple targets (space or comma-separated)`);
+    console.log(`  ${C.green}pokecode filter +cmd -bash${C.reset}           Add or remove targets incrementally`);
+    console.log(`  ${C.green}pokecode filter none${C.reset}                 Pause passive tracking everywhere\n`);
+    console.log(`${C.bold}VALID TARGETS:${C.reset}`);
+    console.log(`  ${C.cyan}${ALL_TARGETS.join(', ')}${C.reset}`);
+    console.log(`  ${C.dim}Shortcuts: all, terminals, vscode (vscode-ext + vscode-terminal), ps/pwsh, gitbash, none${C.reset}\n`);
+    return;
+  }
+
+  if (t === 'terminals' || t === 'on' || t === 'off' || t === 'shells' || t === 'setup') {
+    console.log(`${C.bold}${C.cyan}VS POKECODE - MULTI-TERMINAL SETUP GUIDE${C.reset}\n`);
+    console.log(`  ${C.green}pokecode on${C.reset}                          Install & enable hooks for all detected shells`);
+    console.log(`  ${C.green}pokecode on --shell=powershell${C.reset}       Install PowerShell profile hook only`);
+    console.log(`  ${C.green}pokecode on --shell=cmd${C.reset}              Install Windows CMD AutoRun (+ Clink Lua if Clink installed)`);
+    console.log(`  ${C.green}pokecode on --shell=bash${C.reset}             Install Bash / Git Bash hook (~/.bashrc + ~/.bash_profile)`);
+    console.log(`  ${C.green}pokecode on --target=powershell,cmd${C.reset}  Enable hooks and apply a target filter immediately`);
+    console.log(`  ${C.green}pokecode off [--shell=...]${C.reset}           Remove hooks (all shells or a specific shell)\n`);
+    console.log(`  ${C.dim}Windows note: PowerShell & Git Bash track every command automatically. For passive${C.reset}`);
+    console.log(`  ${C.dim}word-tracking in CMD, install Clink (optional) or use 'pokecode watch' / 'pokecode spawn'.${C.reset}\n`);
+    return;
+  }
+
+  if (t === 'catch' || t === 'berry' || t === 'flee' || t === 'spawn') {
+    console.log(`${C.bold}${C.cyan}VS POKECODE - CATCHING & ENCOUNTERS${C.reset}\n`);
+    console.log(`  ${C.green}pokecode spawn${C.reset}                       Summon a wild Pokemon encounter (10s cooldown)`);
+    console.log(`  ${C.green}pokecode catch [pb|gb|ub|mb]${C.reset}         Throw a Poke Ball, Great, Ultra, or Master Ball (3s cooldown)`);
+    console.log(`  ${C.green}pokecode berry [rz|gr]${C.reset}               Feed Razz (1.35x) or Golden Razz (2.2x) Berry before throwing`);
+    console.log(`  ${C.green}pokecode flee${C.reset}                        Run away from the active wild Pokemon\n`);
+    return;
+  }
+
+  if (t === 'dex' || t === 'search' || t === 'ascii') {
+    console.log(`${C.bold}${C.cyan}VS POKECODE - POKEDEX, SEARCH & ASCII ART${C.reset}\n`);
+    console.log(`  ${C.green}pokecode dex [all|caught|seen|missing]${C.reset}  Filter your Pokedex archive`);
+    console.log(`  ${C.green}pokecode dex <name|id>${C.reset}                  Show a Pokemon's Pokedex entry & catch count`);
+    console.log(`  ${C.green}pokecode search <name|id>${C.reset}               Live stats, abilities, lore & ASCII art (1-1025+)`);
+    console.log(`  ${C.green}pokecode ascii <name|id> [flags]${C.reset}        3D-shaded ASCII art (--shiny, --style=depth|color|mono, --width=N)\n`);
+    return;
+  }
+
+  if (t && t !== 'all') {
+    console.log(`${C.dim}No dedicated help topic for "${topic}". Showing full command reference:${C.reset}\n`);
+  }
+
   console.log(`${C.bold}CATCHING & ENCOUNTERS:${C.reset}`);
   console.log(`  ${C.green}pokecode spawn${C.reset}              Summon a wild Pokemon encounter (10s cooldown)`);
   console.log(`  ${C.green}pokecode catch [ball]${C.reset}       Throw a ball at the active wild Pokemon (3s cooldown)`);
@@ -39,17 +108,103 @@ export function printHelp(banner = ''): void {
   console.log(`  ${C.green}pokecode ascii <name|id>${C.reset}    Render any Pokemon as real-time 3D-shaded ASCII art`);
   console.log(`                              ${C.dim}Flags: --shiny, --style=depth|color|mono, --width=N, --no-bg, --no-glow, --no-edges${C.reset}\n`);
 
+  console.log(`${C.bold}TERMINAL & EDITOR FILTERING (REAL-TIME):${C.reset}`);
+  console.log(`  ${C.green}pokecode filter${C.reset}             Show active targets, current terminal & hook status`);
+  console.log(`  ${C.green}pokecode filter all${C.reset}         Run across ALL terminals + VS Code`);
+  console.log(`  ${C.green}pokecode filter <targets>${C.reset}   Run ONLY on chosen targets (e.g. powershell, cmd, bash, vscode, terminals)`);
+  console.log(`  ${C.green}pokecode filter +t / -t${C.reset}     Add or remove a target (e.g. pokecode filter +cmd -vscode-ext)`);
+  console.log(`  ${C.green}pokecode filter none${C.reset}        Pause passive tracking everywhere\n`);
+
   console.log(`${C.bold}PROGRESS & MODE:${C.reset}`);
-  console.log(`  ${C.green}pokecode watch${C.reset}              Interactive typing mode (supports catch, berry, flee, dex, search, help)`);
+  console.log(`  ${C.green}pokecode watch${C.reset}              Interactive typing mode (supports catch, berry, flee, filter, dex, search, help)`);
   console.log(`  ${C.green}pokecode stats${C.reset}              View trainer card, inventory, active encounter & cooldowns`);
-  console.log(`  ${C.green}pokecode on [--shell=...]${C.reset}   Enable shell hooks (bash/zsh/fish; spawns every 8 words, 30s cooldown)`);
-  console.log(`  ${C.green}pokecode off${C.reset}                Disable shell hooks across bash, zsh, and fish\n`);
+  console.log(`  ${C.green}pokecode on [--shell=...]${C.reset}   Enable shell hooks (powershell, cmd, bash, zsh, fish; spawns every 8 words)`);
+  console.log(`  ${C.green}pokecode off [--shell=...]${C.reset}  Disable shell hooks across terminals\n`);
 
   console.log(`${C.bold}TOOLS & SETUP:${C.reset}`);
-  console.log(`  ${C.green}pokecode doctor${C.reset}             Check Node.js, shell hooks, cache, color mode & cooldowns`);
+  console.log(`  ${C.green}pokecode doctor${C.reset}             Check Node.js, shell hooks, target filter, cache, color mode & PATH`);
   console.log(`  ${C.green}pokecode web${C.reset}                Launch browser preview on http://localhost:3000`);
   console.log(`  ${C.green}pokecode code [dir]${C.reset}         Launch VS Code with VS POKECODE`);
-  console.log(`  ${C.green}pokecode help${C.reset}               Show this help guide\n`);
+  console.log(`  ${C.green}pokecode help [topic]${C.reset}       Show this help guide (topics: filter, terminals, catch, dex)\n`);
+}
+
+export interface FilterCommandResult {
+  ok: boolean;
+  filter: TargetFilterConfig;
+  message?: string;
+}
+
+export function runFilterCommand(
+  rawArgs: string[],
+  installer: PluginInstaller,
+  tracker: WordTracker
+): FilterCommandResult {
+  const first = (rawArgs[0] || '').trim().toLowerCase();
+  const current = tracker.getFilter();
+
+  if (first === 'help' || first === '--help' || first === '-h') {
+    printHelp('', 'filter');
+    return { ok: true, filter: current };
+  }
+
+  if (rawArgs.length === 0 || first === 'status' || first === 'show' || first === 'list') {
+    const ctx = detectTerminalContext(process.env);
+    const activeHere = isTerminalAllowed(current, ctx);
+    const vscodeOn = isVsCodeExtensionAllowed(current);
+    const hooks = installer.getStatus();
+
+    console.log(`\n${C.bold}${C.cyan}VS POKECODE TARGET FILTER${C.reset}`);
+    console.log(`  Active Mode:       ${C.bold}${current.mode.toUpperCase()}${C.reset}`);
+    console.log(`  Allowed Targets:   ${C.green}${formatTargetFilterSummary(current)}${C.reset}`);
+    console.log(`  Current Terminal:  shell=${C.cyan}${ctx.shell}${C.reset}, vscode-term=${ctx.inVsCodeTerminal ? 'yes' : 'no'} -> ${activeHere ? `${C.green}[ACTIVE HERE]${C.reset}` : `${C.yellow}[FILTERED OUT]${C.reset}`}`);
+    console.log(`  VS Code Editor:    ${vscodeOn ? `${C.green}[ACTIVE]${C.reset}` : `${C.yellow}[PAUSED BY FILTER]${C.reset}`}`);
+    console.log(`  Installed Hooks:   ps=${hooks.powershell ? `${C.green}on${C.reset}` : `${C.dim}off${C.reset}`}  cmd=${hooks.cmd ? `${C.green}on${C.reset}` : `${C.dim}off${C.reset}`}  bash=${hooks.bash ? `${C.green}on${C.reset}` : `${C.dim}off${C.reset}`}  zsh=${hooks.zsh ? `${C.green}on${C.reset}` : `${C.dim}off${C.reset}`}  fish=${hooks.fish ? `${C.green}on${C.reset}` : `${C.dim}off${C.reset}`}`);
+    console.log(`\n  ${C.dim}Examples: pokecode filter all | powershell | cmd | bash | vscode | terminals | none${C.reset}`);
+    console.log(`  ${C.dim}More:     pokecode help filter${C.reset}\n`);
+    return { ok: true, filter: current };
+  }
+
+  try {
+    const nextFilter = parseTargetFilterArgs(rawArgs, current);
+    const saved = tracker.setFilter(nextFilter);
+
+    // Ensure hooks are installed only for newly targeted local shells not yet hooked
+    try {
+      const currentStatus = installer.getStatus();
+      if (saved.mode === 'all') {
+        if (
+          !currentStatus.powershell ||
+          (!currentStatus.cmd && process.platform === 'win32') ||
+          !currentStatus.bash
+        ) {
+          installer.installAll('auto');
+        }
+      } else if (saved.mode === 'custom') {
+        for (const t of saved.targets) {
+          if (
+            (t === 'powershell' || t === 'cmd' || t === 'bash' || t === 'zsh' || t === 'fish') &&
+            !currentStatus[t]
+          ) {
+            if (t === 'fish' && process.platform === 'win32') continue;
+            if (t === 'cmd' && process.platform !== 'win32') continue;
+            installer.installAll(t);
+          }
+        }
+      }
+    } catch (_) {}
+
+    const summary = formatTargetFilterSummary(saved);
+    console.log(`${C.green}${C.bold}VS POKECODE filter updated!${C.reset}`);
+    console.log(`  Active Targets: ${C.cyan}${summary}${C.reset}`);
+    console.log(`  VS Code Editor: ${isVsCodeExtensionAllowed(saved) ? `${C.green}enabled${C.reset}` : `${C.yellow}paused${C.reset}`}`);
+    console.log(`  ${C.dim}(Synced in real time across VS Code and all terminals)${C.reset}\n`);
+    return { ok: true, filter: saved, message: summary };
+  } catch (err: any) {
+    const msg = err instanceof TargetFilterParseError ? err.message : (err?.message || String(err));
+    console.error(`${C.red}${msg}${C.reset}\n`);
+    process.exitCode = 1;
+    return { ok: false, filter: current, message: msg };
+  }
 }
 
 export function printStats(banner = ''): void {

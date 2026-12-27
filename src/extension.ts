@@ -1,13 +1,22 @@
 import * as vscode from 'vscode';
+import * as crypto from 'crypto';
 import { GameEngine } from './core/game-engine';
 import { PokeStatusBar } from './ui/status-bar';
 import { PokeWebviewProvider } from './ui/webview-provider';
-import { ActiveEncounter, PokemonInstance } from './types';
+import { ActiveEncounter, PokemonInstance, TargetEnvironment } from './types';
 import { LevelUpResult } from './core/evolution-engine';
+import {
+  ALL_TARGETS,
+  formatTargetFilterSummary,
+  parseTargetFilterArgs
+} from './core/target-filter';
+import { PluginInstaller } from './terminal/plugin-installer';
+import { buildHelpGuideHtml } from './ui/hud-helpers';
 
 let gameEngine: GameEngine;
 let statusBar: PokeStatusBar;
 let webviewProvider: PokeWebviewProvider;
+let helpPanel: vscode.WebviewPanel | undefined;
 
 export function activate(context: vscode.ExtensionContext) {
   console.log('VS POKECODE is activating!');
@@ -17,6 +26,15 @@ export function activate(context: vscode.ExtensionContext) {
     onStateUpdate: (state) => {
       statusBar.update();
       webviewProvider.postMessage('STATE_UPDATE', state);
+      if (helpPanel) {
+        helpPanel.webview.postMessage({
+          type: 'FILTER_STATE',
+          payload: {
+            summary: state.targetFilterSummary,
+            vscodeActive: state.vscodeActive
+          }
+        });
+      }
     },
     onEncounterSpawned: (encounter: ActiveEncounter) => {
       statusBar.update();
@@ -123,8 +141,12 @@ export function activate(context: vscode.ExtensionContext) {
 
   context.subscriptions.push(
     vscode.commands.registerCommand('vs-pokecode.spawnWild', () => {
-      gameEngine.forceSpawn();
-      vscode.window.showInformationMessage('Summoned a wild Pokemon encounter!');
+      const spawned = gameEngine.forceSpawn();
+      if (spawned) {
+        vscode.window.showInformationMessage('Summoned a wild Pokemon encounter!');
+      } else {
+        vscode.window.showInformationMessage('A wild Pokemon encounter is already active!');
+      }
     })
   );
 
@@ -164,6 +186,141 @@ export function activate(context: vscode.ExtensionContext) {
         gameEngine.setBuddy(selection.instanceId);
         vscode.window.showInformationMessage(`Active companion set to ${selection.label}!`);
       }
+    })
+  );
+
+  const applyVsCodeFilter = (rawArgs: string[]) => {
+    const next = parseTargetFilterArgs(rawArgs, gameEngine.getTargetFilter());
+    const saved = gameEngine.setTargetFilter(next);
+    try {
+      const installer = new PluginInstaller();
+      const status = installer.getStatus();
+      if (saved.mode === 'all') {
+        if (!status.powershell || (!status.cmd && process.platform === 'win32') || !status.bash) {
+          installer.installAll('auto');
+        }
+      } else if (saved.mode === 'custom') {
+        for (const t of saved.targets) {
+          if (
+            (t === 'powershell' || t === 'cmd' || t === 'bash' || t === 'zsh' || t === 'fish') &&
+            !status[t]
+          ) {
+            if (t === 'fish' && process.platform === 'win32') continue;
+            if (t === 'cmd' && process.platform !== 'win32') continue;
+            installer.installAll(t);
+          }
+        }
+      }
+    } catch (_) {}
+    vscode.window.showInformationMessage(
+      `VS POKECODE filter set to: ${formatTargetFilterSummary(saved)}`
+    );
+  };
+
+  context.subscriptions.push(
+    vscode.commands.registerCommand('vs-pokecode.filterTargets', async () => {
+      const current = gameEngine.getTargetFilter();
+      const presets: Array<{ label: string; description: string; args?: string[]; custom?: boolean }> = [
+        {
+          label: 'All Terminals & VS Code',
+          description: 'Run on PowerShell, CMD, Git Bash, Zsh, Fish, and VS Code',
+          args: ['all']
+        },
+        {
+          label: 'VS Code Only',
+          description: 'Run in VS Code editor and VS Code integrated terminals only',
+          args: ['vscode']
+        },
+        {
+          label: 'All Terminals Only (Pause Editor)',
+          description: 'Run in PowerShell, CMD, Bash, Zsh, Fish, and VS Code terminal',
+          args: ['terminals']
+        },
+        {
+          label: 'PowerShell Only',
+          description: 'Run in PowerShell (Windows PowerShell / pwsh) only',
+          args: ['powershell']
+        },
+        {
+          label: 'Windows CMD Only',
+          description: 'Run in Windows Command Prompt (cmd.exe) only',
+          args: ['cmd']
+        },
+        {
+          label: 'Bash / Git Bash Only',
+          description: 'Run in Bash / Git Bash only',
+          args: ['bash']
+        },
+        {
+          label: 'Custom Multi-Select...',
+          description: 'Pick any combination of terminals and VS Code',
+          custom: true
+        },
+        {
+          label: 'Pause Everywhere',
+          description: 'Pause passive tracking in all terminals and VS Code',
+          args: ['none']
+        }
+      ];
+
+      const picked = await vscode.window.showQuickPick(presets, {
+        placeHolder: `Current filter: ${formatTargetFilterSummary(current)}`
+      });
+      if (!picked) return;
+
+      try {
+        if (picked.custom) {
+          const currentSet = new Set<TargetEnvironment>(current.targets);
+          const picks = await vscode.window.showQuickPick(
+            ALL_TARGETS.map(t => ({
+              label: t,
+              picked: currentSet.has(t)
+            })),
+            {
+              canPickMany: true,
+              placeHolder: 'Select active environments for VS POKECODE'
+            }
+          );
+          if (!picks) return;
+          applyVsCodeFilter(picks.length === 0 ? ['none'] : picks.map(p => p.label));
+        } else if (picked.args) {
+          applyVsCodeFilter(picked.args);
+        }
+      } catch (err: any) {
+        vscode.window.showWarningMessage(err?.message || 'Failed to update filter');
+      }
+    })
+  );
+
+  context.subscriptions.push(
+    vscode.commands.registerCommand('vs-pokecode.showHelp', () => {
+      if (helpPanel) {
+        helpPanel.reveal(vscode.ViewColumn.One);
+        return;
+      }
+      helpPanel = vscode.window.createWebviewPanel(
+        'vsPokecodeHelp',
+        'VS POKECODE Help & Guide',
+        vscode.ViewColumn.One,
+        { enableScripts: true }
+      );
+      const nonce = crypto.randomBytes(16).toString('hex');
+      const summary = formatTargetFilterSummary(gameEngine.getTargetFilter());
+      helpPanel.webview.html = buildHelpGuideHtml(summary, gameEngine.isActiveInVsCode(), nonce);
+      helpPanel.webview.onDidReceiveMessage((msg: any) => {
+        if (msg?.type === 'SET_FILTER' && Array.isArray(msg.payload?.args)) {
+          try {
+            applyVsCodeFilter(msg.payload.args);
+          } catch (err: any) {
+            vscode.window.showWarningMessage(err?.message || 'Invalid filter target');
+          }
+        } else if (msg?.type === 'OPEN_FILTER_PICKER') {
+          vscode.commands.executeCommand('vs-pokecode.filterTargets');
+        }
+      });
+      helpPanel.onDidDispose(() => {
+        helpPanel = undefined;
+      });
     })
   );
 
