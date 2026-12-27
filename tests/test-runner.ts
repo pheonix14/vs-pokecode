@@ -2,6 +2,7 @@ import * as assert from 'assert';
 import * as fs from 'fs';
 import * as path from 'path';
 import * as os from 'os';
+import { execFileSync } from 'child_process';
 import { PokeFileSystem } from '../src/storage/file-system';
 import { SaveManager } from '../src/storage/save-manager';
 import { TypingEngine } from '../src/core/typing-engine';
@@ -533,6 +534,43 @@ try {
     assert.ok(helpHtml.includes('CMD'), 'Help HTML covers CMD');
 
     engine.dispose();
+  });
+
+  // Test 14: End-to-end CLI subprocess execution against built bin/pokecode.js
+  await runTest('Built bin/pokecode.js CLI executes help, filter, hook, and doctor cleanly in isolated home', () => {
+    const cliBin = path.resolve(__dirname, '..', 'bin', 'pokecode.js');
+    if (!fs.existsSync(cliBin)) {
+      throw new Error(`Missing built CLI at ${cliBin}`);
+    }
+    const isoHome = path.join(testDir, 'cli_e2e_home');
+    fs.mkdirSync(isoHome, { recursive: true });
+    const env = {
+      ...process.env,
+      HOME: isoHome,
+      USERPROFILE: isoHome,
+      LOCALAPPDATA: path.join(isoHome, 'AppData', 'Local'),
+      POKECODE_OFFLINE: '1'
+    };
+
+    const helpOut = execFileSync(process.execPath, [cliBin, 'help', 'filter'], { env, encoding: 'utf-8' });
+    assert.ok(helpOut.includes('TERMINAL & EDITOR FILTER GUIDE'), 'CLI help filter renders topic guide');
+
+    const filterPsOut = execFileSync(process.execPath, [cliBin, 'filter', 'powershell'], { env, encoding: 'utf-8' });
+    assert.ok(filterPsOut.includes('powershell'), 'CLI filter powershell confirms active target');
+
+    // Filtered-out cmd hook must NOT increment session words
+    execFileSync(process.execPath, [cliBin, 'hook', '--shell=cmd', 'one two three four'], { env, encoding: 'utf-8' });
+    const sessionAfterCmd = JSON.parse(fs.readFileSync(path.join(isoHome, '.pokecode', 'terminal_session.json'), 'utf-8'));
+    assert.strictEqual(sessionAfterCmd.totalWords, 0, 'CLI hook ignores cmd when filtered to powershell');
+
+    // Matching powershell hook DOES increment session words
+    execFileSync(process.execPath, [cliBin, 'hook', '--shell=powershell', 'one two three four'], { env, encoding: 'utf-8' });
+    const sessionAfterPs = JSON.parse(fs.readFileSync(path.join(isoHome, '.pokecode', 'terminal_session.json'), 'utf-8'));
+    assert.strictEqual(sessionAfterPs.totalWords, 4, 'CLI hook counts powershell when filtered to powershell');
+
+    const doctorOut = execFileSync(process.execPath, [cliBin, 'doctor'], { env, encoding: 'utf-8' });
+    assert.ok(doctorOut.includes('VS POKECODE DOCTOR'), 'CLI doctor executes cleanly');
+    assert.ok(doctorOut.includes('Target Filter:'), 'CLI doctor shows Target Filter');
   });
 
 } finally {
