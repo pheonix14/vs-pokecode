@@ -10,6 +10,7 @@ import { EvolutionEngine } from '../src/core/evolution-engine';
 import { GameEngine } from '../src/core/game-engine';
 import { WordTracker } from '../src/terminal/word-tracker';
 import { PluginInstaller } from '../src/terminal/plugin-installer';
+import { printHelp, runFilterCommand } from '../src/terminal/commands';
 import { POKEMON_BY_ID } from '../src/data/pokemon-db';
 import {
   ALL_TARGETS,
@@ -406,6 +407,57 @@ try {
     assert.ok(afterPsProfile.includes('function scrcpy'), 'Uninstall preserves existing profile content');
     assert.ok(!afterPsProfile.includes('pokecode.plugin.ps1'), 'Uninstall removes pokecode PowerShell block');
     assert.strictEqual(fs.existsSync(path.join(clinkDir, 'pokecode.lua')), false, 'Uninstall removes Clink script');
+  });
+
+  // Test 12: CLI filter & topic help commands
+  await runTest('runFilterCommand and printHelp handle targets, status, invalid input, and topics', () => {
+    const cliDir = path.join(testDir, 'cli_cmd_test');
+    const fakeHome = path.join(cliDir, 'home');
+    const pokeDir = path.join(fakeHome, '.pokecode');
+    const installer = new PluginInstaller({
+      homeDir: fakeHome,
+      platform: 'win32',
+      skipRegistry: true,
+      hasGitBash: true
+    });
+    const tracker = new WordTracker(pokeDir);
+
+    const origLog = console.log;
+    const origErr = console.error;
+    const logs: string[] = [];
+    const errs: string[] = [];
+    console.log = (...a: any[]) => logs.push(a.join(' '));
+    console.error = (...a: any[]) => errs.push(a.join(' '));
+    const prevExit = process.exitCode;
+    try {
+      const r1 = runFilterCommand(['powershell'], installer, tracker);
+      assert.strictEqual(r1.ok, true);
+      assert.deepStrictEqual(r1.filter.targets, ['powershell']);
+
+      const r2 = runFilterCommand(['vscode'], installer, tracker);
+      assert.strictEqual(r2.ok, true);
+      assert.deepStrictEqual(r2.filter.targets, ['vscode-ext', 'vscode-terminal']);
+
+      const r3 = runFilterCommand(['status'], installer, tracker);
+      assert.strictEqual(r3.ok, true);
+      assert.ok(logs.join('\n').includes('vscode-ext'), 'Status output prints active targets');
+
+      const rBad = runFilterCommand(['definitely-not-a-shell'], installer, tracker);
+      assert.strictEqual(rBad.ok, false);
+      assert.deepStrictEqual(tracker.getFilter().targets, ['vscode-ext', 'vscode-terminal'], 'Invalid filter must not overwrite saved filter');
+      assert.ok(errs.join('\n').includes('Unknown target'));
+      process.exitCode = prevExit;
+
+      logs.length = 0;
+      printHelp('', 'filter');
+      const helpOut = logs.join('\n');
+      assert.ok(helpOut.includes('pokecode filter'), 'Topic help prints filter guide');
+      assert.ok(helpOut.includes('powershell'), 'Topic help mentions powershell');
+    } finally {
+      console.log = origLog;
+      console.error = origErr;
+      process.exitCode = prevExit;
+    }
   });
 
 } finally {

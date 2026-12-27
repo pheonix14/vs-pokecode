@@ -1,5 +1,7 @@
 import * as readline from 'readline';
 import { WordTracker } from './word-tracker';
+import { PluginInstaller } from './plugin-installer';
+import { formatTargetFilterSummary } from '../core/target-filter';
 import {
   C,
   printHelp,
@@ -8,18 +10,25 @@ import {
   runSearchCommand,
   runCatchCommand,
   runBerryCommand,
-  runFleeCommand
+  runFleeCommand,
+  runFilterCommand
 } from './commands';
 
 export function startInteractiveWatcher(): void {
   const tracker = new WordTracker();
-  tracker.setEnabled(true);
+  const installer = new PluginInstaller();
+  if (tracker.getFilter().mode === 'none') {
+    console.log(`${C.yellow}Note: Target filter is currently "none". Run 'filter all' to resume passive hooks.${C.reset}`);
+  } else {
+    tracker.setEnabled(true);
+  }
 
   console.log(`\n${C.bold}${C.cyan}╔═══════════════════════════════════════════════════════════════╗${C.reset}`);
   console.log(`${C.bold}${C.cyan}║   VS POKECODE - Interactive Terminal Typing Mode              ║${C.reset}`);
   console.log(`${C.bold}${C.cyan}╚═══════════════════════════════════════════════════════════════╝${C.reset}`);
+  console.log(`${C.dim}Filter: ${formatTargetFilterSummary(tracker.getFilter())}${C.reset}`);
   console.log(`${C.dim}Type any text or code below. Wild Pokemon appear every 8 words (with cooldowns).${C.reset}`);
-  console.log(`${C.dim}Commands: catch [pb|gb|ub|mb], berry [rz|gr], flee, spawn, dex, search <name>, stats, help, exit${C.reset}\n`);
+  console.log(`${C.dim}Commands: catch [pb|gb|ub|mb], berry [rz|gr], flee, spawn, filter [targets], dex, search <name>, stats, help [topic], exit${C.reset}\n`);
 
   const rl = readline.createInterface({
     input: process.stdin,
@@ -64,10 +73,12 @@ export function startInteractiveWatcher(): void {
           await runDexCommand(rest);
         } else if (head === 'search' || head === 'find' || head === 'lookup') {
           await runSearchCommand(rest);
+        } else if (head === 'filter' || head === 'only') {
+          runFilterCommand(head === 'only' && rest.length > 0 ? ['only', ...rest] : rest, installer, tracker);
         } else if (head === 'stats') {
           printStats();
         } else if (head === 'help' || head === '?') {
-          printHelp();
+          printHelp('', rest.join(' '));
         } else {
           const words = parts.filter(w => w.length > 0);
           const session = tracker.getSession();

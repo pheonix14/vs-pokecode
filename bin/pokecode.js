@@ -51,6 +51,15 @@ var PokeFileSystem = class {
   getBaseDir() {
     return this.baseDir;
   }
+  getFileMtimeMs(filename) {
+    try {
+      const targetPath = path.join(this.baseDir, filename);
+      if (!fs.existsSync(targetPath)) return 0;
+      return fs.statSync(targetPath).mtimeMs;
+    } catch (_) {
+      return 0;
+    }
+  }
   initializeDirectories() {
     const dirs = [this.baseDir, this.sessionsDir, this.backupsDir];
     for (const dir of dirs) {
@@ -64,19 +73,25 @@ var PokeFileSystem = class {
    */
   atomicWriteJson(filename, data) {
     const targetPath = path.join(this.baseDir, filename);
-    const tempPath = `${targetPath}.${Date.now()}.tmp`;
+    const suffix = `${process.pid}.${Date.now()}.${Math.random().toString(36).slice(2, 6)}`;
+    const tempPath = `${targetPath}.${suffix}.tmp`;
     const jsonStr = JSON.stringify(data, null, 2);
     try {
       fs.writeFileSync(tempPath, jsonStr, "utf-8");
       fs.renameSync(tempPath, targetPath);
     } catch (err) {
-      if (fs.existsSync(tempPath)) {
-        try {
-          fs.unlinkSync(tempPath);
-        } catch (_) {
+      try {
+        fs.writeFileSync(targetPath, jsonStr, "utf-8");
+      } catch (_) {
+        throw new Error(`[PokeFS] Failed to atomic-write ${filename}: ${err}`);
+      } finally {
+        if (fs.existsSync(tempPath)) {
+          try {
+            fs.unlinkSync(tempPath);
+          } catch (_) {
+          }
         }
       }
-      throw new Error(`[PokeFS] Failed to atomic-write ${filename}: ${err}`);
     }
   }
   readJson(filename) {
@@ -661,6 +676,12 @@ var TARGET_ALIASES = {
   terminal: [...TERMINAL_TARGETS],
   "all-terminals": [...TERMINAL_TARGETS]
 };
+var TargetFilterParseError = class extends Error {
+  constructor(message) {
+    super(message);
+    this.name = "TargetFilterParseError";
+  }
+};
 function dedupeTargets(targets) {
   const seen = /* @__PURE__ */ new Set();
   const out = [];
@@ -696,6 +717,146 @@ function normalizeTargetFilter(raw) {
     return { mode: "custom", targets: clean };
   }
   return { mode: "all", targets: [...ALL_TARGETS] };
+}
+function resolveAlias(token) {
+  const normalized = token.trim().toLowerCase();
+  const resolved = TARGET_ALIASES[normalized];
+  if (!resolved) {
+    throw new TargetFilterParseError(
+      `Unknown target "${token}". Valid targets: all, terminals, powershell, cmd, bash, zsh, fish, vscode, vscode-ext, vscode-terminal, none`
+    );
+  }
+  return resolved;
+}
+function parseTargetFilterArgs(rawArgs, current) {
+  const base = normalizeTargetFilter(current);
+  const tokens = rawArgs.flatMap((arg) => arg.split(",")).map((t) => t.trim()).filter(Boolean);
+  if (tokens.length === 0) {
+    return base;
+  }
+  const firstLower = tokens[0].toLowerCase();
+  const isIncremental = firstLower === "add" || firstLower === "remove" || firstLower === "rm" || tokens.every((t) => t.startsWith("+") || t.startsWith("-"));
+  if (isIncremental) {
+    const working = new Set(
+      base.mode === "all" ? ALL_TARGETS : base.targets
+    );
+    let pendingOp = null;
+    for (const tok of tokens) {
+      const lower = tok.toLowerCase();
+      if (lower === "add") {
+        pendingOp = "add";
+        continue;
+      }
+      if (lower === "remove" || lower === "rm") {
+        pendingOp = "remove";
+        continue;
+      }
+      let op = pendingOp;
+      let cleanTok = tok;
+      if (tok.startsWith("+")) {
+        op = "add";
+        cleanTok = tok.slice(1);
+      } else if (tok.startsWith("-")) {
+        op = "remove";
+        cleanTok = tok.slice(1);
+      }
+      if (!op || !cleanTok) {
+        throw new TargetFilterParseError(`Invalid filter modifier "${tok}".`);
+      }
+      const targets = resolveAlias(cleanTok);
+      for (const t of targets) {
+        if (op === "add") working.add(t);
+        else working.delete(t);
+      }
+    }
+    const next = ALL_TARGETS.filter((t) => working.has(t));
+    if (next.length === 0) return { mode: "none", targets: [] };
+    if (next.length === ALL_TARGETS.length) return { mode: "all", targets: [...ALL_TARGETS] };
+    return { mode: "custom", targets: next };
+  }
+  const effectiveTokens = firstLower === "only" ? tokens.slice(1) : tokens;
+  if (effectiveTokens.length === 0) {
+    throw new TargetFilterParseError('Specify at least one target after "only".');
+  }
+  if (effectiveTokens.length === 1) {
+    const single = effectiveTokens[0].toLowerCase();
+    if (single === "all" || single === "everything" || single === "*") {
+      return { mode: "all", targets: [...ALL_TARGETS] };
+    }
+    if (single === "none" || single === "off" || single === "pause") {
+      return { mode: "none", targets: [] };
+    }
+  }
+  const collected = [];
+  for (const tok of effectiveTokens) {
+    const lower = tok.toLowerCase();
+    if (lower === "all" || lower === "everything" || lower === "*") {
+      return { mode: "all", targets: [...ALL_TARGETS] };
+    }
+    if (lower === "none" || lower === "off" || lower === "pause") {
+      throw new TargetFilterParseError('Cannot combine "none" with other targets.');
+    }
+    collected.push(...resolveAlias(tok));
+  }
+  const deduped = dedupeTargets(collected);
+  if (deduped.length === ALL_TARGETS.length) {
+    return { mode: "all", targets: [...ALL_TARGETS] };
+  }
+  return { mode: "custom", targets: deduped };
+}
+function detectTerminalContext(env = process.env, explicitShell) {
+  const inVsCodeTerminal = (env.TERM_PROGRAM || "").toLowerCase() === "vscode";
+  const normalizedExplicit = (explicitShell || env.POKECODE_SHELL || "").trim().toLowerCase();
+  if (normalizedExplicit === "powershell" || normalizedExplicit === "cmd" || normalizedExplicit === "bash" || normalizedExplicit === "zsh" || normalizedExplicit === "fish") {
+    return { shell: normalizedExplicit, inVsCodeTerminal };
+  }
+  if (normalizedExplicit === "ps" || normalizedExplicit === "pwsh") {
+    return { shell: "powershell", inVsCodeTerminal };
+  }
+  const shellEnv = (env.SHELL || "").toLowerCase();
+  if (env.ZSH_VERSION || shellEnv.includes("zsh")) {
+    return { shell: "zsh", inVsCodeTerminal };
+  }
+  if (env.FISH_VERSION || shellEnv.includes("fish")) {
+    return { shell: "fish", inVsCodeTerminal };
+  }
+  if (env.BASH_VERSION || env.MSYSTEM || shellEnv.includes("bash")) {
+    return { shell: "bash", inVsCodeTerminal };
+  }
+  if (env.PSExecutionPolicyPreference || env.POWERSHELL_DISTRIBUTION_CHANNEL) {
+    return { shell: "powershell", inVsCodeTerminal };
+  }
+  if (env.PROMPT !== void 0) {
+    return { shell: "cmd", inVsCodeTerminal };
+  }
+  if (process.platform === "win32" && env.PSModulePath) {
+    return { shell: "powershell", inVsCodeTerminal };
+  }
+  return { shell: "unknown", inVsCodeTerminal };
+}
+function isVsCodeExtensionAllowed(filter) {
+  const norm = normalizeTargetFilter(filter);
+  if (norm.mode === "all") return true;
+  if (norm.mode === "none") return false;
+  return norm.targets.includes("vscode-ext");
+}
+function isTerminalAllowed(filter, context) {
+  const norm = normalizeTargetFilter(filter);
+  if (norm.mode === "all") return true;
+  if (norm.mode === "none") return false;
+  if (context.inVsCodeTerminal && norm.targets.includes("vscode-terminal")) {
+    return true;
+  }
+  if (context.shell !== "unknown" && norm.targets.includes(context.shell)) {
+    return true;
+  }
+  return false;
+}
+function formatTargetFilterSummary(filter) {
+  const norm = normalizeTargetFilter(filter);
+  if (norm.mode === "all") return "ALL (every terminal + VS Code)";
+  if (norm.mode === "none") return "NONE (paused everywhere)";
+  return norm.targets.join(", ");
 }
 
 // src/storage/save-manager.ts
@@ -788,11 +949,21 @@ var SaveManager = class {
     trainer.updatedAt = Date.now();
     this.fs.atomicWriteJson("trainer.json", trainer);
     if (settings) {
-      this.fs.atomicWriteJson("settings.json", settings);
+      this.saveSettings(settings);
     }
     if (Math.random() < 0.05) {
       this.fs.createBackup("trainer.json");
     }
+  }
+  /**
+   * Read latest trainer from disk only if it exists and is newer than lastSyncedUpdatedAt.
+   */
+  readNewerTrainerFromDisk(lastSyncedUpdatedAt) {
+    const disk = this.fs.readJson("trainer.json");
+    if (disk && disk.version && (disk.updatedAt || 0) > lastSyncedUpdatedAt) {
+      return this.migrateTrainer(disk);
+    }
+    return null;
   }
   /**
    * Create fresh new trainer with starter Pikachu
@@ -2358,15 +2529,15 @@ var WordTracker = class {
   spawnEngine;
   evolutionEngine;
   activeSpawn = false;
-  constructor() {
-    this.pokeDir = path3.join(os3.homedir(), ".pokecode");
+  constructor(customBaseDir) {
+    this.pokeDir = customBaseDir || path3.join(os3.homedir(), ".pokecode");
     if (!fs3.existsSync(this.pokeDir)) {
       fs3.mkdirSync(this.pokeDir, { recursive: true });
     }
     this.sessionFile = path3.join(this.pokeDir, "terminal_session.json");
     this.activeFile = path3.join(this.pokeDir, "active_encounter.json");
     this.spawnLockFile = path3.join(this.pokeDir, "spawn.lock");
-    this.saveManager = new SaveManager();
+    this.saveManager = new SaveManager(customBaseDir);
     this.spawnEngine = new SpawnEngine();
     this.evolutionEngine = new EvolutionEngine();
     this.session = this.loadSession();
@@ -2483,6 +2654,16 @@ var WordTracker = class {
     this.session.enabled = enabled;
     this.saveSession();
   }
+  getFilter() {
+    const settings = this.saveManager.loadSettings();
+    return normalizeTargetFilter(settings.targetFilter);
+  }
+  setFilter(filter) {
+    const saved = this.saveManager.updateTargetFilter(filter);
+    const norm = normalizeTargetFilter(saved.targetFilter);
+    this.setEnabled(norm.mode !== "none");
+    return norm;
+  }
   setTargetWords(count) {
     this.session = this.loadSession();
     this.session.targetWords = Math.max(1, count);
@@ -2516,7 +2697,7 @@ var WordTracker = class {
    * Always spawns at most ONE wild Pokemon per trigger, respects cooldowns and active encounters,
    * and coordinates via an atomic lock file so concurrent hooks never double-spawn.
    */
-  async processInput(text) {
+  async processInput(text, options) {
     if (!text) return false;
     const trimmed = text.trim();
     if (!trimmed || trimmed.startsWith("pokecode") || trimmed.startsWith("_pokecode")) {
@@ -2527,6 +2708,11 @@ var WordTracker = class {
     if (wordCount === 0) return false;
     this.session = this.loadSession();
     if (!this.session.enabled) return false;
+    const filter = this.getFilter();
+    const ctx = detectTerminalContext(options?.env ?? process.env, options?.shell);
+    if (!isTerminalAllowed(filter, ctx)) {
+      return false;
+    }
     this.session.wordsTyped += wordCount;
     this.session.totalWords += wordCount;
     this.session.lastCommand = trimmed;
@@ -2927,36 +3113,212 @@ ${dim}Another encounter is spawning right now. Try again in a moment.${reset}
 var fs4 = __toESM(require("fs"));
 var path4 = __toESM(require("path"));
 var os4 = __toESM(require("os"));
+var import_child_process2 = require("child_process");
+var FENCE_START = "# >>> VS POKECODE >>>";
+var FENCE_END = "# <<< VS POKECODE <<<";
+var REG_CMD_KEY = "HKCU\\Software\\Microsoft\\Command Processor";
 var PluginInstaller = class {
+  homeDir;
+  localAppData;
+  platform;
+  skipRegistry;
+  hasGitBashOverride;
+  hasPwshOverride;
   pokeDir;
+  psPluginFile;
+  cmdPluginFile;
+  clinkPluginFile;
   bashPluginFile;
   zshPluginFile;
   fishPluginFile;
+  ps5ProfileFile;
+  ps7ProfileFile;
+  psUnixProfileFile;
   bashrcFile;
+  bashProfileFile;
   zshrcFile;
-  constructor() {
-    const home = os4.homedir();
-    this.pokeDir = path4.join(home, ".pokecode");
+  constructor(options = {}) {
+    this.homeDir = options.homeDir || os4.homedir();
+    this.localAppData = options.localAppData || process.env.LOCALAPPDATA || path4.join(this.homeDir, "AppData", "Local");
+    this.platform = options.platform || process.platform;
+    this.skipRegistry = options.skipRegistry ?? false;
+    this.hasGitBashOverride = options.hasGitBash;
+    this.hasPwshOverride = options.hasPwsh;
+    this.pokeDir = path4.join(this.homeDir, ".pokecode");
+    this.psPluginFile = path4.join(this.pokeDir, "pokecode.plugin.ps1");
+    this.cmdPluginFile = path4.join(this.pokeDir, "pokecode.plugin.cmd");
+    this.clinkPluginFile = path4.join(this.pokeDir, "pokecode.clink.lua");
     this.bashPluginFile = path4.join(this.pokeDir, "pokecode.plugin.bash");
     this.zshPluginFile = path4.join(this.pokeDir, "pokecode.plugin.zsh");
-    this.fishPluginFile = path4.join(home, ".config", "fish", "conf.d", "pokecode.fish");
-    this.bashrcFile = path4.join(home, ".bashrc");
-    this.zshrcFile = path4.join(home, ".zshrc");
+    this.fishPluginFile = path4.join(this.homeDir, ".config", "fish", "conf.d", "pokecode.fish");
+    this.ps5ProfileFile = path4.join(this.homeDir, "Documents", "WindowsPowerShell", "Microsoft.PowerShell_profile.ps1");
+    this.ps7ProfileFile = path4.join(this.homeDir, "Documents", "PowerShell", "Microsoft.PowerShell_profile.ps1");
+    this.psUnixProfileFile = path4.join(this.homeDir, ".config", "powershell", "Microsoft.PowerShell_profile.ps1");
+    this.bashrcFile = path4.join(this.homeDir, ".bashrc");
+    this.bashProfileFile = path4.join(this.homeDir, ".bash_profile");
+    this.zshrcFile = path4.join(this.homeDir, ".zshrc");
     if (!fs4.existsSync(this.pokeDir)) {
       fs4.mkdirSync(this.pokeDir, { recursive: true });
     }
+  }
+  get isWindows() {
+    return this.platform === "win32";
+  }
+  hasGitBash() {
+    if (this.hasGitBashOverride !== void 0) return this.hasGitBashOverride;
+    if (!this.isWindows) return false;
+    return fs4.existsSync("C:\\Program Files\\Git\\bin\\bash.exe") || fs4.existsSync("C:\\Program Files (x86)\\Git\\bin\\bash.exe");
+  }
+  hasPwsh() {
+    if (this.hasPwshOverride !== void 0) return this.hasPwshOverride;
+    if (fs4.existsSync(this.ps7ProfileFile)) return true;
+    try {
+      const cmd = this.isWindows ? "where.exe" : "which";
+      (0, import_child_process2.execFileSync)(cmd, ["pwsh"], { stdio: "ignore" });
+      return true;
+    } catch (_) {
+      return false;
+    }
+  }
+  upsertFencedBlock(filePath, bodyLines) {
+    const dir = path4.dirname(filePath);
+    if (!fs4.existsSync(dir)) {
+      fs4.mkdirSync(dir, { recursive: true });
+    }
+    const existing = fs4.existsSync(filePath) ? fs4.readFileSync(filePath, "utf-8") : "";
+    const block = `${FENCE_START}
+${bodyLines.join("\n")}
+${FENCE_END}
+`;
+    const fenceRegex = new RegExp(`\\r?\\n?${escapeRegex(FENCE_START)}[\\s\\S]*?${escapeRegex(FENCE_END)}\\r?\\n?`, "g");
+    if (fenceRegex.test(existing)) {
+      const replaced = existing.replace(fenceRegex, `
+${block}`);
+      if (replaced !== existing) {
+        fs4.writeFileSync(filePath, replaced.trimStart(), "utf-8");
+        return true;
+      }
+      return false;
+    }
+    const sep = existing.length > 0 && !existing.endsWith("\n") ? "\n\n" : existing.length > 0 ? "\n" : "";
+    fs4.writeFileSync(filePath, `${existing}${sep}${block}`, "utf-8");
+    return true;
+  }
+  removeFencedBlock(filePath, legacyPattern) {
+    if (!fs4.existsSync(filePath)) return;
+    let content = fs4.readFileSync(filePath, "utf-8");
+    const fenceRegex = new RegExp(`\\r?\\n?${escapeRegex(FENCE_START)}[\\s\\S]*?${escapeRegex(FENCE_END)}\\r?\\n?`, "g");
+    content = content.replace(fenceRegex, "\n");
+    if (legacyPattern) {
+      content = content.replace(legacyPattern, "\n");
+    }
+    content = content.replace(/\n{3,}/g, "\n\n");
+    fs4.writeFileSync(filePath, content.trimStart(), "utf-8");
+  }
+  generatePowerShellPluginScript() {
+    const psContent = `# VS POKECODE Shell Plugin (PowerShell)
+# Spawns wild Pokemon directly in your terminal every 8 words typed!
+
+$env:POKECODE_SHELL = 'powershell'
+
+foreach ($pkBin in @((Join-Path $env:APPDATA 'npm'), (Join-Path $HOME '.local\\bin'))) {
+  if ((Test-Path $pkBin) -and ($env:PATH -notlike "*$pkBin*")) {
+    $env:PATH = "$pkBin;$env:PATH"
+  }
+}
+
+if (-not (Get-Variable -Name '_POKECODE_INIT' -Scope Global -ErrorAction SilentlyContinue)) {
+  $global:_POKECODE_INIT = $true
+  $pkLast = Get-History -Count 1 -ErrorAction SilentlyContinue
+  $global:_POKECODE_LAST_HIST_ID = if ($pkLast) { $pkLast.Id } else { 0 }
+}
+
+if (-not (Get-Variable -Name '_POKECODE_ORIG_PROMPT' -Scope Global -ErrorAction SilentlyContinue)) {
+  if (Test-Path Function:\\prompt) {
+    $global:_POKECODE_ORIG_PROMPT = (Get-Item Function:\\prompt).ScriptBlock
+  } else {
+    $global:_POKECODE_ORIG_PROMPT = { "PS $($executionContext.SessionState.Path.CurrentLocation)$('>' * ($nestedPromptLevel + 1)) " }
+  }
+}
+
+function global:prompt {
+  $pkPrevExit = $global:LASTEXITCODE
+  try {
+    $pkHist = Get-History -Count 1 -ErrorAction SilentlyContinue
+    if ($pkHist -and ($pkHist.Id -gt $global:_POKECODE_LAST_HIST_ID)) {
+      $global:_POKECODE_LAST_HIST_ID = $pkHist.Id
+      $pkCmd = Get-Command pokecode -ErrorAction SilentlyContinue
+      if ($pkCmd) {
+        & $pkCmd.Source hook --shell=powershell "$($pkHist.CommandLine)"
+      }
+    }
+  } catch {
+  }
+  $global:LASTEXITCODE = $pkPrevExit
+  if ($global:_POKECODE_ORIG_PROMPT) {
+    & $global:_POKECODE_ORIG_PROMPT
+  } else {
+    "PS $($executionContext.SessionState.Path.CurrentLocation)> "
+  }
+}
+`;
+    fs4.writeFileSync(this.psPluginFile, psContent, "utf-8");
+  }
+  generateCmdPluginScripts() {
+    const cmdContent = `@echo off
+if "%POKECODE_NO_AUTORUN%"=="1" goto :eof
+setlocal EnableDelayedExpansion
+set "_pk_cl=!CMDCMDLINE!"
+set "_pk_skip=0"
+if not "!_pk_cl: /c=!"=="!_pk_cl!" set "_pk_skip=1"
+if not "!_pk_cl: /r=!"=="!_pk_cl!" set "_pk_skip=1"
+if "!_pk_skip!"=="1" (
+  endlocal
+  goto :eof
+)
+endlocal
+set "POKECODE_SHELL=cmd"
+if exist "%APPDATA%\\npm" (
+  echo ;%PATH%; | findstr /I /C:";%APPDATA%\\npm;" >nul 2>&1 || set "PATH=%APPDATA%\\npm;%PATH%"
+)
+if exist "%USERPROFILE%\\.local\\bin" (
+  echo ;%PATH%; | findstr /I /C:";%USERPROFILE%\\.local\\bin;" >nul 2>&1 || set "PATH=%USERPROFILE%\\.local\\bin;%PATH%"
+)
+`;
+    fs4.writeFileSync(this.cmdPluginFile, cmdContent, "utf-8");
+    const luaContent = `-- VS POKECODE Clink Hook for Windows CMD
+-- Automatically tracks commands typed in cmd.exe when Clink is installed.
+if not clink then return end
+
+local function pokecode_onendedit(line)
+  if not line or line == "" then return end
+  local trimmed = line:match("^%s*(.-)%s*$")
+  if not trimmed or trimmed == "" then return end
+  local lower = trimmed:lower()
+  if lower:sub(1, 8) == "pokecode" or lower:sub(1, 9) == "_pokecode" then
+    return
+  end
+  local escaped = trimmed:gsub('"', '\\"')
+  os.execute('pokecode hook --shell=cmd "' .. escaped .. '"')
+end
+
+if clink.onendedit then
+  clink.onendedit(pokecode_onendedit)
+end
+`;
+    fs4.writeFileSync(this.clinkPluginFile, luaContent, "utf-8");
   }
   generatePluginScript() {
     const bashContent = `# VS POKECODE Shell Plugin (bash)
 # Spawns wild Pokemon directly in your terminal every 8 words typed!
 
-# Ensure user-local bin is on PATH for zero-sudo installs
+export POKECODE_SHELL=bash
+
 case ":$PATH:" in
   *":$HOME/.local/bin:"*) ;;
   *) [ -d "$HOME/.local/bin" ] && export PATH="$HOME/.local/bin:$PATH" ;;
 esac
 
-# Snapshot latest history entry on load so opening a new terminal does not double-count
 if [ -z "\${_POKECODE_INIT:-}" ]; then
   _POKECODE_INIT=1
   _POKECODE_PREV_CMD=$(HISTTIMEFORMAT= history 1 2>/dev/null | sed 's/^[ ]*[0-9]*[ ]*//')
@@ -2970,14 +3332,13 @@ _pokecode_prompt_hook() {
   if [ -n "$last_cmd" ] && [ "$last_cmd" != "\${_POKECODE_PREV_CMD:-}" ]; then
     _POKECODE_PREV_CMD="$last_cmd"
     if command -v pokecode >/dev/null 2>&1; then
-      pokecode hook "$last_cmd" || true
+      pokecode hook --shell=bash "$last_cmd" || true
     fi
   fi
   return $_pk_exit
 }
 
 if [ -n "\${BASH_VERSION:-}" ]; then
-  # Support both string and array PROMPT_COMMAND (bash 5.1+)
   if declare -p PROMPT_COMMAND 2>/dev/null | grep -q 'declare -a'; then
     _pk_found=0
     for _pk_entry in "\${PROMPT_COMMAND[@]}"; do
@@ -3000,6 +3361,8 @@ fi
     const zshContent = `# VS POKECODE Shell Plugin (zsh)
 # Spawns wild Pokemon directly in your terminal every 8 words typed!
 
+export POKECODE_SHELL=zsh
+
 case ":$PATH:" in
   *":$HOME/.local/bin:"*) ;;
   *) [ -d "$HOME/.local/bin" ] && export PATH="$HOME/.local/bin:$PATH" ;;
@@ -3011,7 +3374,7 @@ _pokecode_precmd() {
     local _pk_cmd="$_POKECODE_PENDING_CMD"
     unset _POKECODE_PENDING_CMD
     if command -v pokecode >/dev/null 2>&1; then
-      pokecode hook "$_pk_cmd" || true
+      pokecode hook --shell=zsh "$_pk_cmd" || true
     fi
   fi
   return $_pk_exit
@@ -3036,6 +3399,8 @@ autoload -Uz add-zsh-hook 2>/dev/null && {
     const fishContent = `# VS POKECODE Shell Plugin (fish)
 # Spawns wild Pokemon directly in your terminal every 8 words typed!
 
+set -gx POKECODE_SHELL fish
+
 if test -d "$HOME/.local/bin"; and not contains "$HOME/.local/bin" $PATH
   set -gx PATH "$HOME/.local/bin" $PATH
 end
@@ -3044,97 +3409,163 @@ function _pokecode_postexec --on-event fish_postexec
   set -l _pk_exit $status
   set -l cmd "$argv"
   if test -n "$cmd"; and command -q pokecode
-    pokecode hook "$cmd"; or true
+    pokecode hook --shell=fish "$cmd"; or true
   end
   return $_pk_exit
 end
 `;
     fs4.writeFileSync(this.fishPluginFile, fishContent, "utf-8");
   }
-  installToBashrc() {
-    this.generatePluginScript();
-    const userShell = (process.env.SHELL || "").toLowerCase();
-    if (!fs4.existsSync(this.bashrcFile)) {
-      if (userShell.includes("bash")) {
-        fs4.writeFileSync(this.bashrcFile, "", "utf-8");
-      } else {
-        return false;
+  installToPowerShell(force = false) {
+    this.generatePowerShellPluginScript();
+    const targets = [];
+    if (this.isWindows) {
+      targets.push(this.ps5ProfileFile);
+      if (this.hasPwsh() || fs4.existsSync(this.ps7ProfileFile)) {
+        targets.push(this.ps7ProfileFile);
+      }
+    } else if (force || this.hasPwsh() || fs4.existsSync(this.psUnixProfileFile)) {
+      targets.push(this.psUnixProfileFile);
+    }
+    if (targets.length === 0) return false;
+    const lines = [
+      'if (Test-Path "$HOME\\.pokecode\\pokecode.plugin.ps1") {',
+      '  . "$HOME\\.pokecode\\pokecode.plugin.ps1"',
+      "}"
+    ];
+    let changed = false;
+    for (const profilePath of targets) {
+      if (this.upsertFencedBlock(profilePath, lines)) {
+        changed = true;
       }
     }
-    const bashrc = fs4.readFileSync(this.bashrcFile, "utf-8");
-    const sourceLine = `
-# VS POKECODE Terminal Plugin (spawns wild Pokemon every 8 words)
-[ -f "$HOME/.pokecode/pokecode.plugin.bash" ] && source "$HOME/.pokecode/pokecode.plugin.bash"
-`;
-    if (!bashrc.includes("pokecode.plugin.bash")) {
-      fs4.appendFileSync(this.bashrcFile, sourceLine, "utf-8");
-      return true;
-    }
-    return false;
+    return changed;
   }
-  installToZshrc() {
+  readCmdAutoRun() {
+    if (!this.isWindows || this.skipRegistry) return null;
+    try {
+      const out = (0, import_child_process2.execFileSync)("reg", ["query", REG_CMD_KEY, "/v", "AutoRun"], {
+        encoding: "utf-8",
+        stdio: ["ignore", "pipe", "ignore"]
+      });
+      const match = out.match(/AutoRun\s+REG_(?:EXPAND_)?SZ\s+(.+)/i);
+      return match ? match[1].trim() : null;
+    } catch (_) {
+      return null;
+    }
+  }
+  stripPokecodeFromAutoRun(current) {
+    if (!current) return "";
+    return current.split(/\s*&\s*/).map((s) => s.trim()).filter((s) => s.length > 0 && !s.toLowerCase().includes("pokecode.plugin.cmd")).join(" & ");
+  }
+  installToCmd() {
+    if (!this.isWindows) return false;
+    this.generateCmdPluginScripts();
+    const clinkDir = path4.join(this.localAppData, "clink");
+    if (fs4.existsSync(clinkDir)) {
+      fs4.copyFileSync(this.clinkPluginFile, path4.join(clinkDir, "pokecode.lua"));
+    }
+    if (!this.skipRegistry) {
+      const existing = this.readCmdAutoRun();
+      const cleaned = this.stripPokecodeFromAutoRun(existing);
+      const hookPart = `if exist "%USERPROFILE%\\.pokecode\\pokecode.plugin.cmd" call "%USERPROFILE%\\.pokecode\\pokecode.plugin.cmd"`;
+      const nextVal = cleaned ? `${cleaned} & ${hookPart}` : hookPart;
+      try {
+        (0, import_child_process2.execFileSync)(
+          "reg",
+          ["add", REG_CMD_KEY, "/v", "AutoRun", "/t", "REG_EXPAND_SZ", "/d", nextVal, "/f"],
+          { stdio: "ignore" }
+        );
+      } catch (_) {
+      }
+    }
+    return true;
+  }
+  installToBashrc(force = false) {
+    this.generatePluginScript();
+    const userShell = (process.env.SHELL || "").toLowerCase();
+    const shouldCreate = force || userShell.includes("bash") || this.hasGitBash();
+    if (!fs4.existsSync(this.bashrcFile)) {
+      if (!shouldCreate) return false;
+      fs4.writeFileSync(this.bashrcFile, "", "utf-8");
+    }
+    this.upsertFencedBlock(this.bashrcFile, [
+      '[ -f "$HOME/.pokecode/pokecode.plugin.bash" ] && source "$HOME/.pokecode/pokecode.plugin.bash"'
+    ]);
+    if (this.isWindows || fs4.existsSync(this.bashProfileFile)) {
+      const bpExisting = fs4.existsSync(this.bashProfileFile) ? fs4.readFileSync(this.bashProfileFile, "utf-8") : "";
+      if (!bpExisting.includes(".bashrc")) {
+        this.upsertFencedBlock(this.bashProfileFile, [
+          '[ -f "$HOME/.bashrc" ] && . "$HOME/.bashrc"'
+        ]);
+      }
+    }
+    return true;
+  }
+  installToZshrc(force = false) {
     this.generateZshPluginScript();
     const userShell = (process.env.SHELL || "").toLowerCase();
     if (!fs4.existsSync(this.zshrcFile)) {
-      if (userShell.includes("zsh")) {
-        fs4.writeFileSync(this.zshrcFile, "", "utf-8");
-      } else {
-        return false;
-      }
+      if (!force && !userShell.includes("zsh")) return false;
+      fs4.writeFileSync(this.zshrcFile, "", "utf-8");
     }
-    const zshrc = fs4.readFileSync(this.zshrcFile, "utf-8");
-    const sourceLine = `
-# VS POKECODE Terminal Plugin (spawns wild Pokemon every 8 words)
-[ -f "$HOME/.pokecode/pokecode.plugin.zsh" ] && source "$HOME/.pokecode/pokecode.plugin.zsh"
-`;
-    if (!zshrc.includes("pokecode.plugin.zsh")) {
-      fs4.appendFileSync(this.zshrcFile, sourceLine, "utf-8");
-      return true;
-    }
-    return false;
+    this.upsertFencedBlock(this.zshrcFile, [
+      '[ -f "$HOME/.pokecode/pokecode.plugin.zsh" ] && source "$HOME/.pokecode/pokecode.plugin.zsh"'
+    ]);
+    return true;
   }
-  installToFish() {
+  installToFish(force = false) {
     const userShell = (process.env.SHELL || "").toLowerCase();
-    const fishConfigDir = path4.join(os4.homedir(), ".config", "fish");
-    if (!fs4.existsSync(fishConfigDir) && !userShell.includes("fish")) {
+    const fishConfigDir = path4.join(this.homeDir, ".config", "fish");
+    if (!force && !fs4.existsSync(fishConfigDir) && !userShell.includes("fish")) {
       return false;
     }
     this.generateFishPluginScript();
     return true;
   }
   /**
-   * Auto-install hooks for all detected shells (bash, zsh, fish), or a specific shell.
+   * Auto-install hooks for all detected shells (PowerShell, CMD, Bash/Git Bash, Zsh, Fish),
+   * or a specific shell.
    */
   installAll(target = "auto") {
     const installed = [];
     const skipped = [];
     const pluginFiles = [];
     const userShell = (process.env.SHELL || "").toLowerCase();
-    const tryBash = target === "bash" || target === "auto" && (fs4.existsSync(this.bashrcFile) || userShell.includes("bash"));
+    const tryPs = target === "powershell" || target === "auto" && (this.isWindows || this.hasPwsh() || fs4.existsSync(this.psUnixProfileFile));
+    const tryCmd = target === "cmd" || target === "auto" && this.isWindows;
+    const tryBash = target === "bash" || target === "auto" && (fs4.existsSync(this.bashrcFile) || userShell.includes("bash") || this.hasGitBash());
     const tryZsh = target === "zsh" || target === "auto" && (fs4.existsSync(this.zshrcFile) || userShell.includes("zsh"));
-    const tryFish = target === "fish" || target === "auto" && (fs4.existsSync(path4.join(os4.homedir(), ".config", "fish")) || userShell.includes("fish"));
+    const tryFish = target === "fish" || target === "auto" && (fs4.existsSync(path4.join(this.homeDir, ".config", "fish")) || userShell.includes("fish"));
+    if (tryPs) {
+      this.installToPowerShell(target === "powershell");
+      installed.push("powershell");
+      pluginFiles.push(this.psPluginFile);
+    } else {
+      skipped.push("powershell");
+    }
+    if (tryCmd && this.installToCmd()) {
+      installed.push("cmd");
+      pluginFiles.push(this.cmdPluginFile);
+    } else {
+      skipped.push("cmd");
+    }
     if (tryBash) {
-      if (target === "bash" && !fs4.existsSync(this.bashrcFile)) {
-        fs4.writeFileSync(this.bashrcFile, "", "utf-8");
-      }
-      this.installToBashrc();
+      this.installToBashrc(target === "bash");
       installed.push("bash");
       pluginFiles.push(this.bashPluginFile);
     } else {
       skipped.push("bash");
     }
     if (tryZsh) {
-      if (target === "zsh" && !fs4.existsSync(this.zshrcFile)) {
-        fs4.writeFileSync(this.zshrcFile, "", "utf-8");
-      }
-      this.installToZshrc();
+      this.installToZshrc(target === "zsh");
       installed.push("zsh");
       pluginFiles.push(this.zshPluginFile);
     } else {
       skipped.push("zsh");
     }
     if (tryFish) {
-      this.generateFishPluginScript();
+      this.installToFish(target === "fish");
       installed.push("fish");
       pluginFiles.push(this.fishPluginFile);
     } else {
@@ -3142,31 +3573,91 @@ end
     }
     return { installed, skipped, pluginFiles };
   }
-  uninstallFromBashrc() {
-    if (fs4.existsSync(this.bashrcFile)) {
-      let bashrc = fs4.readFileSync(this.bashrcFile, "utf-8");
-      bashrc = bashrc.replace(/\n?# VS POKECODE Terminal Plugin[^\n]*\n[^\n]*pokecode\.plugin\.bash"[^\n]*\n?/g, "\n");
-      fs4.writeFileSync(this.bashrcFile, bashrc, "utf-8");
+  uninstallAll(target) {
+    const removePs = !target || target === "powershell";
+    const removeCmd = !target || target === "cmd";
+    const removeBash = !target || target === "bash";
+    const removeZsh = !target || target === "zsh";
+    const removeFish = !target || target === "fish";
+    if (removePs) {
+      this.removeFencedBlock(this.ps5ProfileFile);
+      this.removeFencedBlock(this.ps7ProfileFile);
+      this.removeFencedBlock(this.psUnixProfileFile);
     }
-    if (fs4.existsSync(this.zshrcFile)) {
-      let zshrc = fs4.readFileSync(this.zshrcFile, "utf-8");
-      zshrc = zshrc.replace(/\n?# VS POKECODE Terminal Plugin[^\n]*\n[^\n]*pokecode\.plugin\.zsh"[^\n]*\n?/g, "\n");
-      fs4.writeFileSync(this.zshrcFile, zshrc, "utf-8");
+    if (removeCmd) {
+      const clinkTarget = path4.join(this.localAppData, "clink", "pokecode.lua");
+      if (fs4.existsSync(clinkTarget)) {
+        try {
+          fs4.unlinkSync(clinkTarget);
+        } catch (_) {
+        }
+      }
+      if (this.isWindows && !this.skipRegistry) {
+        const existing = this.readCmdAutoRun();
+        const cleaned = this.stripPokecodeFromAutoRun(existing);
+        try {
+          if (cleaned) {
+            (0, import_child_process2.execFileSync)("reg", ["add", REG_CMD_KEY, "/v", "AutoRun", "/t", "REG_EXPAND_SZ", "/d", cleaned, "/f"], { stdio: "ignore" });
+          } else if (existing !== null) {
+            (0, import_child_process2.execFileSync)("reg", ["delete", REG_CMD_KEY, "/v", "AutoRun", "/f"], { stdio: "ignore" });
+          }
+        } catch (_) {
+        }
+      }
     }
-    if (fs4.existsSync(this.fishPluginFile)) {
+    if (removeBash) {
+      this.removeFencedBlock(
+        this.bashrcFile,
+        /\n?# VS POKECODE Terminal Plugin[^\n]*\n[^\n]*pokecode\.plugin\.bash"[^\n]*\n?/g
+      );
+      this.removeFencedBlock(this.bashProfileFile);
+    }
+    if (removeZsh) {
+      this.removeFencedBlock(
+        this.zshrcFile,
+        /\n?# VS POKECODE Terminal Plugin[^\n]*\n[^\n]*pokecode\.plugin\.zsh"[^\n]*\n?/g
+      );
+    }
+    if (removeFish && fs4.existsSync(this.fishPluginFile)) {
       try {
         fs4.unlinkSync(this.fishPluginFile);
       } catch (_) {
       }
     }
   }
+  uninstallFromBashrc() {
+    this.uninstallAll();
+  }
   getStatus() {
+    const hasPs = [this.ps5ProfileFile, this.ps7ProfileFile, this.psUnixProfileFile].some(
+      (p) => fs4.existsSync(p) && fs4.readFileSync(p, "utf-8").includes("pokecode.plugin.ps1")
+    );
+    const hasCmdFile = fs4.existsSync(this.cmdPluginFile);
+    const hasClink = fs4.existsSync(path4.join(this.localAppData, "clink", "pokecode.lua"));
+    let hasCmdReg = false;
+    if (this.isWindows && !this.skipRegistry) {
+      const regVal = this.readCmdAutoRun();
+      hasCmdReg = Boolean(regVal && regVal.toLowerCase().includes("pokecode.plugin.cmd"));
+    }
+    const hasCmd = this.skipRegistry ? hasCmdFile : hasCmdFile && (hasCmdReg || hasClink);
     const hasBash = fs4.existsSync(this.bashrcFile) && fs4.readFileSync(this.bashrcFile, "utf-8").includes("pokecode.plugin.bash");
     const hasZsh = fs4.existsSync(this.zshrcFile) && fs4.readFileSync(this.zshrcFile, "utf-8").includes("pokecode.plugin.zsh");
     const hasFish = fs4.existsSync(this.fishPluginFile);
-    return { bash: hasBash, zsh: hasZsh, fish: hasFish };
+    return {
+      powershell: hasPs,
+      cmd: hasCmd,
+      bash: hasBash,
+      zsh: hasZsh,
+      fish: hasFish
+    };
+  }
+  isClinkInstalled() {
+    return fs4.existsSync(path4.join(this.localAppData, "clink", "pokecode.lua"));
   }
 };
+function escapeRegex(s) {
+  return s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
 
 // src/terminal/interactive-watcher.ts
 var readline = __toESM(require("readline"));
@@ -3184,8 +3675,72 @@ var C2 = {
   cyan: "\x1B[36m",
   white: "\x1B[37m"
 };
-function printHelp(banner = "") {
+function printHelp(banner = "", topic) {
   if (banner) console.log(banner);
+  const t = (topic || "").trim().toLowerCase();
+  if (t === "filter" || t === "only" || t === "targets") {
+    console.log(`${C2.bold}${C2.cyan}VS POKECODE - TERMINAL & EDITOR FILTER GUIDE${C2.reset}
+`);
+    console.log(`  Control exactly where VS POKECODE runs in real time (changes sync instantly across`);
+    console.log(`  PowerShell, Windows CMD, Git Bash, Zsh, Fish, and VS Code).
+`);
+    console.log(`${C2.bold}USAGE:${C2.reset}`);
+    console.log(`  ${C2.green}pokecode filter${C2.reset}                      Show active filter, terminal context & hook status`);
+    console.log(`  ${C2.green}pokecode filter all${C2.reset}                  Run everywhere (all terminals + VS Code)`);
+    console.log(`  ${C2.green}pokecode filter terminals${C2.reset}            Run on all terminals only (pause VS Code editor)`);
+    console.log(`  ${C2.green}pokecode filter powershell${C2.reset}           Run on PowerShell only`);
+    console.log(`  ${C2.green}pokecode filter cmd${C2.reset}                  Run on Windows Command Prompt (CMD) only`);
+    console.log(`  ${C2.green}pokecode filter bash${C2.reset}                 Run on Bash / Git Bash only`);
+    console.log(`  ${C2.green}pokecode filter vscode${C2.reset}               Run inside VS Code only (editor + VS Code terminal)`);
+    console.log(`  ${C2.green}pokecode filter powershell cmd${C2.reset}       Run on multiple targets (space or comma-separated)`);
+    console.log(`  ${C2.green}pokecode filter +cmd -bash${C2.reset}           Add or remove targets incrementally`);
+    console.log(`  ${C2.green}pokecode filter none${C2.reset}                 Pause passive tracking everywhere
+`);
+    console.log(`${C2.bold}VALID TARGETS:${C2.reset}`);
+    console.log(`  ${C2.cyan}${ALL_TARGETS.join(", ")}${C2.reset}`);
+    console.log(`  ${C2.dim}Shortcuts: all, terminals, vscode (vscode-ext + vscode-terminal), ps/pwsh, gitbash, none${C2.reset}
+`);
+    return;
+  }
+  if (t === "terminals" || t === "on" || t === "off" || t === "shells" || t === "setup") {
+    console.log(`${C2.bold}${C2.cyan}VS POKECODE - MULTI-TERMINAL SETUP GUIDE${C2.reset}
+`);
+    console.log(`  ${C2.green}pokecode on${C2.reset}                          Install & enable hooks for all detected shells`);
+    console.log(`  ${C2.green}pokecode on --shell=powershell${C2.reset}       Install PowerShell profile hook only`);
+    console.log(`  ${C2.green}pokecode on --shell=cmd${C2.reset}              Install Windows CMD AutoRun (+ Clink Lua if Clink installed)`);
+    console.log(`  ${C2.green}pokecode on --shell=bash${C2.reset}             Install Bash / Git Bash hook (~/.bashrc + ~/.bash_profile)`);
+    console.log(`  ${C2.green}pokecode on --target=powershell,cmd${C2.reset}  Enable hooks and apply a target filter immediately`);
+    console.log(`  ${C2.green}pokecode off [--shell=...]${C2.reset}           Remove hooks (all shells or a specific shell)
+`);
+    console.log(`  ${C2.dim}Windows note: PowerShell & Git Bash track every command automatically. For passive${C2.reset}`);
+    console.log(`  ${C2.dim}word-tracking in CMD, install Clink (optional) or use 'pokecode watch' / 'pokecode spawn'.${C2.reset}
+`);
+    return;
+  }
+  if (t === "catch" || t === "berry" || t === "flee" || t === "spawn") {
+    console.log(`${C2.bold}${C2.cyan}VS POKECODE - CATCHING & ENCOUNTERS${C2.reset}
+`);
+    console.log(`  ${C2.green}pokecode spawn${C2.reset}                       Summon a wild Pokemon encounter (10s cooldown)`);
+    console.log(`  ${C2.green}pokecode catch [pb|gb|ub|mb]${C2.reset}         Throw a Poke Ball, Great, Ultra, or Master Ball (3s cooldown)`);
+    console.log(`  ${C2.green}pokecode berry [rz|gr]${C2.reset}               Feed Razz (1.35x) or Golden Razz (2.2x) Berry before throwing`);
+    console.log(`  ${C2.green}pokecode flee${C2.reset}                        Run away from the active wild Pokemon
+`);
+    return;
+  }
+  if (t === "dex" || t === "search" || t === "ascii") {
+    console.log(`${C2.bold}${C2.cyan}VS POKECODE - POKEDEX, SEARCH & ASCII ART${C2.reset}
+`);
+    console.log(`  ${C2.green}pokecode dex [all|caught|seen|missing]${C2.reset}  Filter your Pokedex archive`);
+    console.log(`  ${C2.green}pokecode dex <name|id>${C2.reset}                  Show a Pokemon's Pokedex entry & catch count`);
+    console.log(`  ${C2.green}pokecode search <name|id>${C2.reset}               Live stats, abilities, lore & ASCII art (1-1025+)`);
+    console.log(`  ${C2.green}pokecode ascii <name|id> [flags]${C2.reset}        3D-shaded ASCII art (--shiny, --style=depth|color|mono, --width=N)
+`);
+    return;
+  }
+  if (t && t !== "all") {
+    console.log(`${C2.dim}No dedicated help topic for "${topic}". Showing full command reference:${C2.reset}
+`);
+  }
   console.log(`${C2.bold}CATCHING & ENCOUNTERS:${C2.reset}`);
   console.log(`  ${C2.green}pokecode spawn${C2.reset}              Summon a wild Pokemon encounter (10s cooldown)`);
   console.log(`  ${C2.green}pokecode catch [ball]${C2.reset}       Throw a ball at the active wild Pokemon (3s cooldown)`);
@@ -3201,18 +3756,77 @@ function printHelp(banner = "") {
   console.log(`  ${C2.green}pokecode ascii <name|id>${C2.reset}    Render any Pokemon as real-time 3D-shaded ASCII art`);
   console.log(`                              ${C2.dim}Flags: --shiny, --style=depth|color|mono, --width=N, --no-bg, --no-glow, --no-edges${C2.reset}
 `);
+  console.log(`${C2.bold}TERMINAL & EDITOR FILTERING (REAL-TIME):${C2.reset}`);
+  console.log(`  ${C2.green}pokecode filter${C2.reset}             Show active targets, current terminal & hook status`);
+  console.log(`  ${C2.green}pokecode filter all${C2.reset}         Run across ALL terminals + VS Code`);
+  console.log(`  ${C2.green}pokecode filter <targets>${C2.reset}   Run ONLY on chosen targets (e.g. powershell, cmd, bash, vscode, terminals)`);
+  console.log(`  ${C2.green}pokecode filter +t / -t${C2.reset}     Add or remove a target (e.g. pokecode filter +cmd -vscode-ext)`);
+  console.log(`  ${C2.green}pokecode filter none${C2.reset}        Pause passive tracking everywhere
+`);
   console.log(`${C2.bold}PROGRESS & MODE:${C2.reset}`);
-  console.log(`  ${C2.green}pokecode watch${C2.reset}              Interactive typing mode (supports catch, berry, flee, dex, search, help)`);
+  console.log(`  ${C2.green}pokecode watch${C2.reset}              Interactive typing mode (supports catch, berry, flee, filter, dex, search, help)`);
   console.log(`  ${C2.green}pokecode stats${C2.reset}              View trainer card, inventory, active encounter & cooldowns`);
-  console.log(`  ${C2.green}pokecode on [--shell=...]${C2.reset}   Enable shell hooks (bash/zsh/fish; spawns every 8 words, 30s cooldown)`);
-  console.log(`  ${C2.green}pokecode off${C2.reset}                Disable shell hooks across bash, zsh, and fish
+  console.log(`  ${C2.green}pokecode on [--shell=...]${C2.reset}   Enable shell hooks (powershell, cmd, bash, zsh, fish; spawns every 8 words)`);
+  console.log(`  ${C2.green}pokecode off [--shell=...]${C2.reset}  Disable shell hooks across terminals
 `);
   console.log(`${C2.bold}TOOLS & SETUP:${C2.reset}`);
-  console.log(`  ${C2.green}pokecode doctor${C2.reset}             Check Node.js, shell hooks, cache, color mode & cooldowns`);
+  console.log(`  ${C2.green}pokecode doctor${C2.reset}             Check Node.js, shell hooks, target filter, cache, color mode & PATH`);
   console.log(`  ${C2.green}pokecode web${C2.reset}                Launch browser preview on http://localhost:3000`);
   console.log(`  ${C2.green}pokecode code [dir]${C2.reset}         Launch VS Code with VS POKECODE`);
-  console.log(`  ${C2.green}pokecode help${C2.reset}               Show this help guide
+  console.log(`  ${C2.green}pokecode help [topic]${C2.reset}       Show this help guide (topics: filter, terminals, catch, dex)
 `);
+}
+function runFilterCommand(rawArgs, installer, tracker) {
+  const first = (rawArgs[0] || "").trim().toLowerCase();
+  const current = tracker.getFilter();
+  if (first === "help" || first === "--help" || first === "-h") {
+    printHelp("", "filter");
+    return { ok: true, filter: current };
+  }
+  if (rawArgs.length === 0 || first === "status" || first === "show" || first === "list") {
+    const ctx = detectTerminalContext(process.env);
+    const activeHere = isTerminalAllowed(current, ctx);
+    const vscodeOn = isVsCodeExtensionAllowed(current);
+    const hooks = installer.getStatus();
+    console.log(`
+${C2.bold}${C2.cyan}VS POKECODE TARGET FILTER${C2.reset}`);
+    console.log(`  Active Mode:       ${C2.bold}${current.mode.toUpperCase()}${C2.reset}`);
+    console.log(`  Allowed Targets:   ${C2.green}${formatTargetFilterSummary(current)}${C2.reset}`);
+    console.log(`  Current Terminal:  shell=${C2.cyan}${ctx.shell}${C2.reset}, vscode-term=${ctx.inVsCodeTerminal ? "yes" : "no"} -> ${activeHere ? `${C2.green}[ACTIVE HERE]${C2.reset}` : `${C2.yellow}[FILTERED OUT]${C2.reset}`}`);
+    console.log(`  VS Code Editor:    ${vscodeOn ? `${C2.green}[ACTIVE]${C2.reset}` : `${C2.yellow}[PAUSED BY FILTER]${C2.reset}`}`);
+    console.log(`  Installed Hooks:   ps=${hooks.powershell ? `${C2.green}on${C2.reset}` : `${C2.dim}off${C2.reset}`}  cmd=${hooks.cmd ? `${C2.green}on${C2.reset}` : `${C2.dim}off${C2.reset}`}  bash=${hooks.bash ? `${C2.green}on${C2.reset}` : `${C2.dim}off${C2.reset}`}  zsh=${hooks.zsh ? `${C2.green}on${C2.reset}` : `${C2.dim}off${C2.reset}`}  fish=${hooks.fish ? `${C2.green}on${C2.reset}` : `${C2.dim}off${C2.reset}`}`);
+    console.log(`
+  ${C2.dim}Examples: pokecode filter all | powershell | cmd | bash | vscode | terminals | none${C2.reset}`);
+    console.log(`  ${C2.dim}More:     pokecode help filter${C2.reset}
+`);
+    return { ok: true, filter: current };
+  }
+  try {
+    const nextFilter = parseTargetFilterArgs(rawArgs, current);
+    const saved = tracker.setFilter(nextFilter);
+    if (saved.mode === "all") {
+      installer.installAll("auto");
+    } else if (saved.mode === "custom") {
+      for (const t of saved.targets) {
+        if (t === "powershell" || t === "cmd" || t === "bash" || t === "zsh" || t === "fish") {
+          installer.installAll(t);
+        }
+      }
+    }
+    const summary = formatTargetFilterSummary(saved);
+    console.log(`${C2.green}${C2.bold}VS POKECODE filter updated!${C2.reset}`);
+    console.log(`  Active Targets: ${C2.cyan}${summary}${C2.reset}`);
+    console.log(`  VS Code Editor: ${isVsCodeExtensionAllowed(saved) ? `${C2.green}enabled${C2.reset}` : `${C2.yellow}paused${C2.reset}`}`);
+    console.log(`  ${C2.dim}(Synced in real time across VS Code and all terminals)${C2.reset}
+`);
+    return { ok: true, filter: saved, message: summary };
+  } catch (err) {
+    const msg = err instanceof TargetFilterParseError ? err.message : err?.message || String(err);
+    console.error(`${C2.red}${msg}${C2.reset}
+`);
+    process.exitCode = 1;
+    return { ok: false, filter: current, message: msg };
+  }
 }
 function printStats(banner = "") {
   if (banner) console.log(banner);
@@ -3498,13 +4112,19 @@ function runFleeCommand(tracker) {
 // src/terminal/interactive-watcher.ts
 function startInteractiveWatcher() {
   const tracker = new WordTracker();
-  tracker.setEnabled(true);
+  const installer = new PluginInstaller();
+  if (tracker.getFilter().mode === "none") {
+    console.log(`${C2.yellow}Note: Target filter is currently "none". Run 'filter all' to resume passive hooks.${C2.reset}`);
+  } else {
+    tracker.setEnabled(true);
+  }
   console.log(`
 ${C2.bold}${C2.cyan}\u2554\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2557${C2.reset}`);
   console.log(`${C2.bold}${C2.cyan}\u2551   VS POKECODE - Interactive Terminal Typing Mode              \u2551${C2.reset}`);
   console.log(`${C2.bold}${C2.cyan}\u255A\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u255D${C2.reset}`);
+  console.log(`${C2.dim}Filter: ${formatTargetFilterSummary(tracker.getFilter())}${C2.reset}`);
   console.log(`${C2.dim}Type any text or code below. Wild Pokemon appear every 8 words (with cooldowns).${C2.reset}`);
-  console.log(`${C2.dim}Commands: catch [pb|gb|ub|mb], berry [rz|gr], flee, spawn, dex, search <name>, stats, help, exit${C2.reset}
+  console.log(`${C2.dim}Commands: catch [pb|gb|ub|mb], berry [rz|gr], flee, spawn, filter [targets], dex, search <name>, stats, help [topic], exit${C2.reset}
 `);
   const rl = readline.createInterface({
     input: process.stdin,
@@ -3542,10 +4162,12 @@ ${C2.bold}${C2.cyan}\u2554\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550
           await runDexCommand(rest);
         } else if (head === "search" || head === "find" || head === "lookup") {
           await runSearchCommand(rest);
+        } else if (head === "filter" || head === "only") {
+          runFilterCommand(head === "only" && rest.length > 0 ? ["only", ...rest] : rest, installer, tracker);
         } else if (head === "stats") {
           printStats();
         } else if (head === "help" || head === "?") {
-          printHelp();
+          printHelp("", rest.join(" "));
         } else {
           const words = parts.filter((w) => w.length > 0);
           const session = tracker.getSession();
@@ -3585,7 +4207,7 @@ ${C2.yellow}Trainer session paused! Your progress is saved.${C2.reset}
 }
 
 // src/terminal/cli.ts
-var import_child_process2 = require("child_process");
+var import_child_process3 = require("child_process");
 var path5 = __toESM(require("path"));
 var http2 = __toESM(require("http"));
 var fs5 = __toESM(require("fs"));
@@ -3597,7 +4219,7 @@ ${C2.white}${C2.bold}\u2588\u2588\u2551   \u2588\u2588\u2551\u2588\u2588\u2588\u
 ${C2.white}${C2.bold}\u255A\u2588\u2588\u2557 \u2588\u2588\u2554\u255D\u255A\u2550\u2550\u2550\u2550\u2588\u2588\u2551    ${C2.yellow}\u2588\u2588\u2554\u2550\u2550\u2550\u255D \u2588\u2588\u2551   \u2588\u2588\u2551\u2588\u2588\u2554\u2550\u2588\u2588\u2557 \u2588\u2588\u2554\u2550\u2550\u255D  \u2588\u2588\u2551     \u2588\u2588\u2551   \u2588\u2588\u2551\u2588\u2588\u2551  \u2588\u2588\u2551\u2588\u2588\u2554\u2550\u2550\u255D  
 ${C2.cyan}${C2.bold} \u255A\u2588\u2588\u2588\u2588\u2554\u255D \u2588\u2588\u2588\u2588\u2588\u2588\u2588\u2551    ${C2.yellow}\u2588\u2588\u2551     \u255A\u2588\u2588\u2588\u2588\u2588\u2588\u2554\u255D\u2588\u2588\u2551  \u2588\u2588\u2557\u2588\u2588\u2588\u2588\u2588\u2588\u2588\u2557\u255A\u2588\u2588\u2588\u2588\u2588\u2588\u2557\u255A\u2588\u2588\u2588\u2588\u2588\u2588\u2554\u255D\u2588\u2588\u2588\u2588\u2588\u2588\u2554\u255D\u2588\u2588\u2588\u2588\u2588\u2588\u2588\u2557
 ${C2.cyan}${C2.bold}  \u255A\u2550\u2550\u2550\u255D  \u255A\u2550\u2550\u2550\u2550\u2550\u2550\u255D    ${C2.yellow}\u255A\u2550\u255D      \u255A\u2550\u2550\u2550\u2550\u2550\u255D \u255A\u2550\u255D  \u255A\u2550\u255D\u255A\u2550\u2550\u2550\u2550\u2550\u2550\u255D \u255A\u2550\u2550\u2550\u2550\u2550\u255D \u255A\u2550\u2550\u2550\u2550\u2550\u255D \u255A\u2550\u2550\u2550\u2550\u2550\u255D \u255A\u2550\u2550\u2550\u2550\u2550\u2550\u255D${C2.reset}
-                                                                  ${C2.dim}v0.3.0${C2.reset}
+                                                                  ${C2.dim}v0.4.0${C2.reset}
 `;
 function startWebPreview() {
   const port = Number(process.env.PORT) || 3e3;
@@ -3641,11 +4263,21 @@ function showDoctor(installer, tracker) {
   const cachedCount = fs5.existsSync(cacheDir) ? fs5.readdirSync(cacheDir).filter((f) => f.endsWith(".png")).length : 0;
   const hooks = installer.getStatus();
   const colorMode = detectColorMode();
-  const pathDirs = (process.env.PATH || "").split(path5.delimiter);
+  const pathDirs = (process.env.PATH || "").split(path5.delimiter).map((d) => d.toLowerCase());
   const localBin = path5.join(os5.homedir(), ".local", "bin");
-  const localBinOnPath = pathDirs.includes(localBin);
+  const npmBin = process.env.APPDATA ? path5.join(process.env.APPDATA, "npm") : "";
+  const binOnPath = pathDirs.includes(localBin.toLowerCase()) || (npmBin ? pathDirs.includes(npmBin.toLowerCase()) : false);
   const nodeMajor = parseInt(process.versions.node.split(".")[0], 10);
   const active = tracker.getActiveEncounter();
+  const filter = tracker.getFilter();
+  const ctx = detectTerminalContext(process.env);
+  const activeHere = isTerminalAllowed(filter, ctx);
+  let vsCodeAvailable = false;
+  try {
+    (0, import_child_process3.execFileSync)(process.platform === "win32" ? "where.exe" : "which", ["code"], { stdio: "ignore" });
+    vsCodeAvailable = true;
+  } catch (_) {
+  }
   let dataWritable = false;
   try {
     fs5.mkdirSync(pokeDir, { recursive: true });
@@ -3658,10 +4290,16 @@ ${C2.bold}${C2.cyan}VS POKECODE DOCTOR${C2.reset}`);
   console.log(`  Platform:        ${process.platform} (${process.arch})`);
   console.log(`  Node.js:         v${process.versions.node} ${nodeMajor >= 18 ? `${C2.green}[OK]${C2.reset}` : `${C2.red}[Need >=18]${C2.reset}`}`);
   console.log(`  Color Mode:      ${colorMode} (TERM=${process.env.TERM || "unset"}, COLORTERM=${process.env.COLORTERM || "unset"})`);
+  console.log(`  Current Shell:   ${ctx.shell}${ctx.inVsCodeTerminal ? " (inside VS Code terminal)" : ""} -> ${activeHere ? `${C2.green}[ACTIVE]${C2.reset}` : `${C2.yellow}[FILTERED]${C2.reset}`}`);
+  console.log(`  Target Filter:   ${C2.cyan}${formatTargetFilterSummary(filter)}${C2.reset}`);
+  console.log(`  VS Code CLI:     ${vsCodeAvailable ? `${C2.green}[Found]${C2.reset}` : `${C2.dim}[Not found]${C2.reset}`}  |  Editor Ext: ${isVsCodeExtensionAllowed(filter) ? `${C2.green}active${C2.reset}` : `${C2.yellow}filtered${C2.reset}`}`);
   console.log(`  Data Directory:  ${pokeDir} ${dataWritable ? `${C2.green}[Writable]${C2.reset}` : `${C2.red}[Not writable]${C2.reset}`}`);
   console.log(`  Image Cache:     ${cachedCount} PNG(s) cached in ${cacheDir}`);
-  console.log(`  Shell Hooks:     bash=${hooks.bash ? `${C2.green}on${C2.reset}` : `${C2.dim}off${C2.reset}`}  zsh=${hooks.zsh ? `${C2.green}on${C2.reset}` : `${C2.dim}off${C2.reset}`}  fish=${hooks.fish ? `${C2.green}on${C2.reset}` : `${C2.dim}off${C2.reset}`}`);
-  console.log(`  ~/.local/bin:    ${localBinOnPath ? `${C2.green}[In PATH]${C2.reset}` : `${C2.yellow}[Not in PATH]${C2.reset}`}`);
+  console.log(`  Shell Hooks:     ps=${hooks.powershell ? `${C2.green}on${C2.reset}` : `${C2.dim}off${C2.reset}`}  cmd=${hooks.cmd ? `${C2.green}on${C2.reset}` : `${C2.dim}off${C2.reset}`}  bash=${hooks.bash ? `${C2.green}on${C2.reset}` : `${C2.dim}off${C2.reset}`}  zsh=${hooks.zsh ? `${C2.green}on${C2.reset}` : `${C2.dim}off${C2.reset}`}  fish=${hooks.fish ? `${C2.green}on${C2.reset}` : `${C2.dim}off${C2.reset}`}`);
+  if (process.platform === "win32") {
+    console.log(`  CMD Clink Hook:  ${installer.isClinkInstalled() ? `${C2.green}installed${C2.reset}` : `${C2.dim}not installed (AutoRun + CLI ready; install Clink for passive CMD tracking)${C2.reset}`}`);
+  }
+  console.log(`  CLI on PATH:     ${binOnPath ? `${C2.green}[In PATH]${C2.reset}` : `${C2.yellow}[Not in PATH]${C2.reset}`}`);
   console.log(`  Cooldowns:       auto=${SPAWN_COOLDOWN_MS / 1e3}s  manual=${MANUAL_SPAWN_COOLDOWN_MS / 1e3}s  catch=${CATCH_COOLDOWN_MS / 1e3}s`);
   console.log(`  Active Wild:     ${active ? `${active.species.name} Lv.${active.pokemon.level} (${active.turnsRemaining}/${active.maxTurns} left, flees in ${formatDuration(active.expiresAt - Date.now())})` : "none"}`);
   console.log(`  Offline Mode:    ${process.env.POKECODE_OFFLINE === "1" ? "enabled" : "disabled"}
@@ -3677,39 +4315,75 @@ async function main() {
     case "enable":
     case "install": {
       const shellFlag = args.find((a) => a.startsWith("--shell="));
+      const targetFlag = args.find((a) => a.startsWith("--target="));
       const rawTarget = shellFlag ? shellFlag.split("=")[1].toLowerCase() : "auto";
-      const target = rawTarget === "bash" || rawTarget === "zsh" || rawTarget === "fish" ? rawTarget : "auto";
+      const target = rawTarget === "powershell" || rawTarget === "cmd" || rawTarget === "bash" || rawTarget === "zsh" || rawTarget === "fish" ? rawTarget : "auto";
       const res = installer.installAll(target);
-      tracker.setEnabled(true);
+      if (targetFlag) {
+        const filterVal = targetFlag.slice("--target=".length);
+        tracker.setFilter(parseTargetFilterArgs([filterVal], tracker.getFilter()));
+      } else if (tracker.getFilter().mode === "none") {
+        tracker.setFilter(DEFAULT_TARGET_FILTER);
+      } else {
+        tracker.setEnabled(true);
+      }
       console.log(`${C2.green}${C2.bold}VS POKECODE Terminal Plugin Enabled!${C2.reset}`);
       if (res.installed.length > 0) {
         console.log(`Installed shell hooks for: ${C2.cyan}${res.installed.join(", ")}${C2.reset}`);
-        console.log(`A wild Pokemon will now spawn every 8 words typed (${SPAWN_COOLDOWN_MS / 1e3}s cooldown).`);
-        console.log(`Catch spawns with: ${C2.green}pokecode catch${C2.reset} | ${C2.cyan}pokecode berry${C2.reset} | ${C2.dim}pokecode flee${C2.reset}`);
+        console.log(`Active target filter:      ${C2.cyan}${formatTargetFilterSummary(tracker.getFilter())}${C2.reset}`);
+        console.log(`A wild Pokemon spawns every 8 words typed (${SPAWN_COOLDOWN_MS / 1e3}s cooldown).`);
+        console.log(`Catch spawns with: ${C2.green}pokecode catch${C2.reset} | ${C2.cyan}pokecode berry${C2.reset} | ${C2.dim}pokecode filter${C2.reset}`);
         const hints = [];
+        if (res.installed.includes("powershell")) hints.push(". $PROFILE");
         if (res.installed.includes("bash")) hints.push("source ~/.bashrc");
         if (res.installed.includes("zsh")) hints.push("source ~/.zshrc");
         if (res.installed.includes("fish")) hints.push("exec fish");
-        console.log(`${C2.dim}Tip: Run ${hints.join(" or ")} (or open a new terminal window) to activate.${C2.reset}
-`);
+        if (hints.length > 0) {
+          console.log(`${C2.dim}Tip: Run ${hints.join(" or ")} (or open a new terminal window) to activate.${C2.reset}`);
+        }
+        console.log("");
       } else {
-        console.log(`${C2.yellow}No supported shell config detected (bash/zsh/fish).${C2.reset}`);
-        console.log(`${C2.dim}Tip: Pass --shell=bash, --shell=zsh, or --shell=fish explicitly.${C2.reset}
+        console.log(`${C2.yellow}No supported shell config detected (powershell/cmd/bash/zsh/fish).${C2.reset}`);
+        console.log(`${C2.dim}Tip: Pass --shell=powershell, --shell=cmd, --shell=bash, --shell=zsh, or --shell=fish explicitly.${C2.reset}
 `);
       }
       break;
     }
     case "off":
     case "disable":
-    case "uninstall":
-      installer.uninstallFromBashrc();
-      tracker.setEnabled(false);
-      console.log(`${C2.yellow}VS POKECODE Terminal Plugin Disabled (bash, zsh, fish).${C2.reset}
+    case "uninstall": {
+      const shellFlag = args.find((a) => a.startsWith("--shell="));
+      const rawTarget = shellFlag ? shellFlag.split("=")[1].toLowerCase() : "";
+      const target = rawTarget === "powershell" || rawTarget === "cmd" || rawTarget === "bash" || rawTarget === "zsh" || rawTarget === "fish" ? rawTarget : void 0;
+      installer.uninstallAll(target);
+      if (!target) {
+        tracker.setEnabled(false);
+        console.log(`${C2.yellow}VS POKECODE Terminal Plugin Disabled across PowerShell, CMD, Bash, Zsh, and Fish.${C2.reset}
 `);
+      } else {
+        console.log(`${C2.yellow}VS POKECODE Terminal Plugin Disabled for ${target}.${C2.reset}
+`);
+      }
+      break;
+    }
+    case "filter":
+      runFilterCommand(args.slice(1), installer, tracker);
+      break;
+    case "only":
+      runFilterCommand(args.length > 1 ? ["only", ...args.slice(1)] : [], installer, tracker);
       break;
     case "hook": {
-      const cmdText = args.slice(1).join(" ");
-      await tracker.processInput(cmdText);
+      const hookArgs = args.slice(1);
+      let explicitShell;
+      const textParts = [];
+      for (const a of hookArgs) {
+        if (a.startsWith("--shell=")) {
+          explicitShell = a.slice("--shell=".length);
+        } else {
+          textParts.push(a);
+        }
+      }
+      await tracker.processInput(textParts.join(" "), { shell: explicitShell });
       break;
     }
     case "spawn":
@@ -3761,7 +4435,7 @@ async function main() {
     case "vs": {
       const dir = args[1] || ".";
       console.log(`${C2.green}Opening VS Code with VS POKECODE in ${dir}...${C2.reset}`);
-      const child = (0, import_child_process2.spawn)("code", [dir], { stdio: "inherit", detached: true });
+      const child = (0, import_child_process3.spawn)("code", [dir], { stdio: "inherit", detached: true });
       child.on("error", () => {
         console.error(`${C2.red}Could not launch VS Code ("code" command not found in PATH).${C2.reset}`);
         console.error(`${C2.dim}Install VS Code or enable "Shell Command: Install 'code' command in PATH".${C2.reset}`);
@@ -3773,7 +4447,7 @@ async function main() {
     case "help":
     case "--help":
     case "-h":
-      printHelp(BANNER);
+      printHelp(BANNER, args.slice(1).join(" "));
       break;
     default:
       if (args.length > 0) {
